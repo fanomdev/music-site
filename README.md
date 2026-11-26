@@ -1,5 +1,10 @@
 # Music Site — AI-powered music generation
 
+## About
+
+Side B is the same YouTube Music a million tabs already give you, re-cut as an object that moves. The interface is liquid glass — translucent, refractive, always in motion — built as a web app with GPU-driven effects, then wrapped as an Android app via Bubblewrap's Trusted Web Activity for a store-installable PWA. One codebase, two front doors, zero compromise on the feel of the glass.
+
+
 An [AI](https://github.com/fanomdev)-powered music app built on the
 [Freefield](https://github.com/fanomdev) stack — an open-source,
 open-weights pipeline for generative media.
