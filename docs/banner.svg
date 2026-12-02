@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-label="Side B / Music Site banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0b1020"/><stop offset="1" stop-color="#FF3D71" stop-opacity=".45"/></linearGradient>
+    <linearGradient id="ac" x1="0" x2="1"><stop stop-color="#FF3D71"/><stop offset="1" stop-color="#7C5CFF"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#FF3D71" stop-opacity=".4"/><stop offset="1" stop-color="#FF3D71" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#ffffff" stroke-opacity=".045"/></pattern>
+  </defs>
+  <rect width="1200" height="300" fill="url(#bg)"/>
+  <rect width="1200" height="300" fill="url(#grid)"/>
+  <circle cx="990" cy="150" r="230" fill="url(#glow)"/>
+  
+  <path d="M820 170 C860 90 900 90 940 170 S1020 250 1060 170 S1140 90 1180 170" fill="none" stroke="#FF3D71" stroke-width="4" stroke-linecap="round"/>
+  <path d="M820 200 C860 120 900 120 940 200 S1020 280 1060 200" fill="none" stroke="#7C5CFF" stroke-width="2" stroke-linecap="round" opacity=".6"/>
+  <rect x="0" y="296" width="1200" height="4" fill="url(#ac)"/>
+  <text x="64" y="86" font-family="Inter,Segoe UI,Helvetica,Arial,sans-serif" font-size="17" letter-spacing="5" font-weight="600" fill="#7C5CFF">FANOM / AUDIO / GENERATIVE MEDIA</text>
+  <text x="62" y="170" font-family="Inter,Segoe UI,Helvetica,Arial,sans-serif" font-size="62" font-weight="800" fill="#ffffff">Side B / Music Site</text>
+  <text x="65" y="218" font-family="Inter,Segoe UI,Helvetica,Arial,sans-serif" font-size="21" fill="#aab4c8">A Freefield music app: a full song from a style description and optional lyrics.</text>
+</svg>
