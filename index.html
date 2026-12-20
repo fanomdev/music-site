@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#08090c" />
+    <meta name="description" content="Side B — a liquid-glass music player for your local files and YouTube Music streams, with synced lyrics." />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" type="image/svg+xml" href="/logo-mark.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/icon-180.png" />
+    <title>Side B — Music in liquid glass</title>
+    <style>
+      html { background: #08090c; color-scheme: dark; }
+      body { margin: 0; }
+      #root:empty::after {
+        content: ""; position: fixed; inset: 0;
+        background: radial-gradient(60% 50% at 50% 40%, #1b1d26 0%, #08090c 70%);
+      }
+      .boot {
+        position: fixed; inset: 0; display: grid; place-items: center; z-index: 50;
+        color: #f4f1ea; font: 500 13px/1.4 ui-sans-serif, system-ui, sans-serif; letter-spacing: .18em; text-transform: uppercase;
+        transition: opacity .5s ease;
+      }
+      .boot img { width: 56px; height: 56px; border-radius: 16px; display: block; margin: 0 auto 14px; box-shadow: 0 18px 40px -18px rgba(0,0,0,.8); }
+      .boot span { display: block; text-align: center; opacity: .6; }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="boot"><div><img src="/logo.svg" alt="" /><span>Side B</span></div></div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

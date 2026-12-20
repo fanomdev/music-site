@@ -1,0 +1,1114 @@
+import { useSyncExternalStore } from "react";
+import type {
+  HistoryEntry,
+  LyricLine,
+  LyricsFont,
+  LyricsResult,
+  PersistedState,
+  PlayerStyle,
+  Playlist,
+  RepeatMode,
+  Route,
+  Toast,
+  Track,
+  ViewName,
+} from "../types";
+import { ARTIST_ACCENTS, CATALOG_BY_ID, SEED_PLAYLISTS, STARTER_IDS } from "../data/catalog";
+import { DEFAULT_ACCENT, coverOf, extractAccent, peekAccent, type AccentPair } from "../lib/color";
+import { clamp, uid } from "../lib/format";
+import { importLocalFiles, loadLocalTracks, removeLocalRecord } from "../lib/local";
+import { loadPersisted, savePersisted } from "../lib/storage";
+
+/* ------------------------------------------------------------------ */
+/* Routing                                                             */
+/* ------------------------------------------------------------------ */
+
+export function parseRoute(pathname: string): Route {
+  const path = pathname.replace(/\/+$/, "") || "/";
+  if (path === "/") return { view: "home" };
+  if (path === "/search") return { view: "search" };
+  if (path === "/library") return { view: "library" };
+  if (path === "/liked") return { view: "liked" };
+  if (path === "/now") return { view: "now" };
+  if (path === "/flow") return { view: "coverflow" };
+  const playlist = /^\/playlist\/(.+)$/.exec(path);
+  if (playlist) return { view: "playlist", id: decodeURIComponent(playlist[1]) };
+  const artist = /^\/artist\/(.+)$/.exec(path);
+  if (artist) return { view: "artist", id: decodeURIComponent(artist[1]) };
+  return { view: "home" };
+}
+
+export function routeToPath(route: Route): string {
+  switch (route.view) {
+    case "home":
+      return "/";
+    case "search":
+      return "/search";
+    case "library":
+      return "/library";
+    case "liked":
+      return "/liked";
+    case "now":
+      return "/now";
+    case "coverflow":
+      return "/flow";
+    case "playlist":
+      return `/playlist/${encodeURIComponent(route.id || "")}`;
+    case "artist":
+      return `/artist/${encodeURIComponent(route.id || "")}`;
+    default:
+      return "/";
+  }
+}
+
+const VIEW_TITLES: Record<ViewName, string> = {
+  home: "Home",
+  search: "Search",
+  library: "Library",
+  liked: "Liked songs",
+  now: "Now playing",
+  coverflow: "Cover Flow",
+  playlist: "Playlist",
+  artist: "Artist",
+};
+
+export function viewTitle(view: ViewName): string {
+  return VIEW_TITLES[view];
+}
+
+/* ------------------------------------------------------------------ */
+/* State                                                               */
+/* ------------------------------------------------------------------ */
+
+export type OverlayName = "queue" | "import" | "settings" | "newPlaylist";
+
+export interface AppState {
+  route: Route;
+  initialized: boolean;
+
+  // library & user data
+  likes: string[];
+  history: HistoryEntry[];
+  playlists: Playlist[];
+  localTracks: Track[];
+  userTracks: Record<string, Track>;
+
+  // playback
+  queue: Track[];
+  queueIndex: number;
+  current: Track | null;
+  playing: boolean;
+  buffering: boolean;
+  currentTime: number;
+  duration: number;
+  volume: number;
+  muted: boolean;
+  repeat: RepeatMode;
+  shuffle: boolean;
+  playError: string | null;
+  accent: AccentPair;
+
+  // preferences & ui
+  style: PlayerStyle;
+  lyricsFont: LyricsFont;
+  toasts: Toast[];
+  overlays: Record<OverlayName, boolean>;
+  playlistPicker: { trackId: string | null };
+}
+
+type Listener = () => void;
+
+const MAX_HISTORY = 24;
+
+export class PlayerStore {
+  private state: AppState;
+  private listeners = new Set<Listener>();
+  private audio: HTMLAudioElement;
+  private registry = new Map<string, Track>();
+  private order: number[] | null = null;
+  private loadToken = 0;
+  private retryCount = 0;
+  private historyCounted = false;
+  private toastSeq = 0;
+  private lyricsCache = new Map<string, LyricsResult>();
+  private lyricsInflight = new Map<string, Promise<LyricsResult>>();
+  private initPromise: Promise<void> | null = null;
+
+  constructor() {
+    this.state = {
+      route: typeof window !== "undefined" ? parseRoute(window.location.pathname) : { view: "home" },
+      initialized: false,
+      likes: [],
+      history: [],
+      playlists: SEED_PLAYLISTS,
+      localTracks: [],
+      userTracks: {},
+      queue: [],
+      queueIndex: -1,
+      current: null,
+      playing: false,
+      buffering: false,
+      currentTime: 0,
+      duration: 0,
+      volume: 0.8,
+      muted: false,
+      repeat: "off",
+      shuffle: false,
+      playError: null,
+      accent: DEFAULT_ACCENT,
+      style: "glass",
+      lyricsFont: "sans",
+      toasts: [],
+      overlays: { queue: false, import: false, settings: false, newPlaylist: false },
+      playlistPicker: { trackId: null },
+    };
+    this.audio = new Audio();
+    this.audio.preload = "auto";
+    this.bindAudio();
+  }
+
+  /* ------------------------------ plumbing ------------------------------ */
+
+  subscribe = (listener: Listener): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getState = (): AppState => this.state;
+
+  private emit(): void {
+    for (const listener of this.listeners) listener();
+  }
+
+  private setState(patch: Partial<AppState> | ((state: AppState) => Partial<AppState>)): void {
+    const next = typeof patch === "function" ? patch(this.state) : patch;
+    this.state = { ...this.state, ...next };
+    this.emit();
+  }
+
+  /* ------------------------------ init ------------------------------ */
+
+  init(): Promise<void> {
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.doInit();
+    return this.initPromise;
+  }
+
+  private async doInit(): Promise<void> {
+    const persisted = loadPersisted();
+
+    // 1) Built-in catalog is always available.
+    for (const [id, track] of CATALOG_BY_ID) this.registry.set(id, track);
+
+    // 2) Restore user data.
+    const userTracks: Record<string, Track> = { ...(persisted?.tracks || {}) };
+    for (const [id, track] of Object.entries(userTracks)) {
+      if (!this.registry.has(id) && track && track.id) this.registry.set(id, { ...track, localUrl: undefined, localCoverUrl: undefined });
+    }
+
+    // 3) Restore local files.
+    const localTracks = await loadLocalTracks();
+    for (const track of localTracks) this.registry.set(track.id, track);
+
+    const playlists = (persisted?.playlists?.length ? persisted.playlists : SEED_PLAYLISTS).map((playlist) => ({
+      ...playlist,
+      accent: playlist.accent || ARTIST_ACCENTS[0],
+      trackIds: Array.isArray(playlist.trackIds) ? playlist.trackIds : [],
+    }));
+
+    // 4) Rebuild the queue.
+    const queue = (persisted?.queueIds || []).map((id) => this.registry.get(id)).filter((track): track is Track => Boolean(track));
+    let queueIndex = clamp(persisted?.queueIndex ?? 0, 0, Math.max(0, queue.length - 1));
+    if (queue.length === 0) queueIndex = -1;
+
+    let current: Track | null = queueIndex >= 0 ? queue[queueIndex] : null;
+    if (!current && persisted?.lastTrackId) current = this.registry.get(persisted.lastTrackId) || null;
+
+    const volume = clamp(persisted?.volume ?? 0.8, 0, 1);
+    this.audio.volume = volume;
+    this.audio.muted = false;
+
+    this.setState({
+      initialized: true,
+      likes: persisted?.likes || [],
+      history: (persisted?.history || []).filter((entry) => Boolean(entry?.trackId)).slice(0, MAX_HISTORY),
+      playlists,
+      userTracks,
+      localTracks,
+      queue,
+      queueIndex,
+      current,
+      duration: current?.duration || 0,
+      volume,
+      repeat: persisted?.repeat || "off",
+      shuffle: Boolean(persisted?.shuffle),
+      style: persisted?.style || "glass",
+      lyricsFont: persisted?.lyricsFont || "sans",
+    });
+
+    if (this.state.shuffle && queue.length > 1) this.rebuildOrder(Math.max(0, queueIndex));
+    if (current) {
+      // Prepare the first track without autoplaying (browsers block audio before a gesture).
+      const url = current.source === "local" ? current.localUrl : current.audioUrl;
+      if (url) {
+        this.audio.src = url;
+        this.audio.load();
+      }
+      this.updateMediaSession(current);
+      this.refreshAccent(current);
+    }
+    this.bindMediaSession();
+    window.addEventListener("popstate", this.handlePopState);
+    document.addEventListener("keydown", this.handleGlobalKey);
+    this.persist();
+  }
+
+  private handlePopState = (): void => {
+    this.setState({ route: parseRoute(window.location.pathname) });
+  };
+
+  private handleGlobalKey = (event: KeyboardEvent): void => {
+    const target = event.target as HTMLElement | null;
+    const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+    if (event.key === "Escape") {
+      if (this.state.playlistPicker.trackId) {
+        this.setState({ playlistPicker: { trackId: null } });
+        return;
+      }
+      const openOverlay = (Object.keys(this.state.overlays) as OverlayName[]).find((name) => this.state.overlays[name]);
+      if (openOverlay) {
+        this.setOverlay(openOverlay, false);
+        return;
+      }
+    }
+    if (typing) return;
+    const mod = event.metaKey || event.ctrlKey;
+    if (event.code === "Space" && !mod) {
+      // Don't hijack Space when a button/link/slider has focus — let the browser click it.
+      const interactive = target && target.closest("button, a, input, [role='slider'], [role='tab']");
+      if (interactive) return;
+      event.preventDefault();
+      this.togglePlay();
+    } else if (event.key === "ArrowRight" && event.altKey) {
+      this.next();
+    } else if (event.key === "ArrowLeft" && event.altKey) {
+      this.prev();
+    } else if (event.key.toLowerCase() === "m" && !mod) {
+      this.toggleMute();
+    }
+  };
+
+  /* ------------------------------ audio events ------------------------------ */
+
+  private bindAudio(): void {
+    const audio = this.audio;
+    audio.addEventListener("playing", () => {
+      const patch: Partial<AppState> = { playing: true, buffering: false, playError: null };
+      if (!this.historyCounted && this.state.current) {
+        this.historyCounted = true;
+        const entry: HistoryEntry = { trackId: this.state.current.id, at: Date.now() };
+        patch.history = [entry, ...this.state.history.filter((item) => item.trackId !== entry.trackId)].slice(0, MAX_HISTORY);
+      }
+      this.setState(patch);
+      this.persist();
+      this.syncMediaState();
+    });
+    audio.addEventListener("play", () => {
+      this.setState({ playing: true });
+      this.syncMediaState();
+    });
+    audio.addEventListener("pause", () => {
+      if (this.state.playing) this.setState({ playing: false });
+      this.syncMediaState();
+    });
+    audio.addEventListener("waiting", () => {
+      if (this.state.current && !this.state.playError) this.setState({ buffering: true });
+    });
+    audio.addEventListener("canplay", () => {
+      if (this.state.buffering) this.setState({ buffering: false });
+    });
+    audio.addEventListener("loadedmetadata", () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        if (Math.abs(audio.duration - this.state.duration) > 0.5) this.setState({ duration: audio.duration });
+      }
+    });
+    audio.addEventListener("durationchange", () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0 && Math.abs(audio.duration - this.state.duration) > 0.5) {
+        this.setState({ duration: audio.duration });
+      }
+    });
+    audio.addEventListener("timeupdate", () => {
+      // Avoid pointless renders when paused and not seeking.
+      if (audio.paused && this.state.currentTime === audio.currentTime) return;
+      this.setState({ currentTime: audio.currentTime || 0 });
+    });
+    audio.addEventListener("ended", () => this.handleEnded());
+    audio.addEventListener("error", () => this.handleAudioError());
+    audio.addEventListener("volumechange", () => {
+      const muted = audio.muted;
+      if (muted !== this.state.muted) this.setState({ muted });
+    });
+  }
+
+  private bindMediaSession(): void {
+    if (!("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    const safe = (action: MediaSessionAction, handler: MediaSessionActionHandler) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        /* unsupported action */
+      }
+    };
+    safe("play", () => this.togglePlay());
+    safe("pause", () => this.togglePlay());
+    safe("previoustrack", () => this.prev());
+    safe("nexttrack", () => this.next());
+    safe("seekto", (details) => {
+      if (typeof details.seekTime === "number") this.seek(details.seekTime);
+    });
+    safe("seekbackward", () => this.seek(this.audio.currentTime - 10));
+    safe("seekforward", () => this.seek(this.audio.currentTime + 10));
+    safe("stop", () => {
+      this.audio.pause();
+    });
+  }
+
+  private updateMediaSession(track: Track): void {
+    if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+    try {
+      const art = coverOf(track);
+      const artwork = art
+        ? ["96x96", "256x256", "512x512"].map((sizes) => ({
+            src: new URL(art, window.location.href).href,
+            sizes,
+            type: art.endsWith(".svg") ? "image/svg+xml" : "image/jpeg",
+          }))
+        : [];
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title,
+        artist: track.artist,
+        album: track.album || "Side B",
+        artwork,
+      });
+    } catch {
+      /* MediaMetadata is best-effort */
+    }
+  }
+
+  private syncMediaState(): void {
+    if (!("mediaSession" in navigator)) return;
+    navigator.mediaSession.playbackState = this.state.playing ? "playing" : "paused";
+  }
+
+  /* ------------------------------ registry ------------------------------ */
+
+  track(id: string | null | undefined): Track | undefined {
+    return id ? this.registry.get(id) : undefined;
+  }
+
+  tracks(ids: string[]): Track[] {
+    return ids.map((id) => this.registry.get(id)).filter((track): track is Track => Boolean(track));
+  }
+
+  /** Everything Side B knows about: catalog, local files and saved online tracks. */
+  allTracks(): Track[] {
+    return Array.from(this.registry.values());
+  }
+
+  isBuiltIn(track: Track): boolean {
+    return track.source === "local" || CATALOG_BY_ID.has(track.id);
+  }
+
+  /** Register a track (e.g. from online search) so queue, likes and playlists can reference it. */
+  remember(track: Track): Track {
+    const existing = this.registry.get(track.id);
+    if (existing) return existing;
+    const canonical = CATALOG_BY_ID.get(track.id) || track;
+    this.registry.set(track.id, canonical);
+    if (!this.isBuiltIn(canonical)) {
+      const clean: Track = { ...canonical };
+      delete clean.localUrl;
+      delete clean.localCoverUrl;
+      this.setState((state) => ({ userTracks: { ...state.userTracks, [clean.id]: clean } }));
+    }
+    return canonical;
+  }
+
+  /* ------------------------------ persistence ------------------------------ */
+
+  private persist(): void {
+    const state = this.state;
+    const tracks: Record<string, Track> = {};
+    for (const [id, track] of Object.entries(state.userTracks)) {
+      if (!CATALOG_BY_ID.has(id)) tracks[id] = track;
+    }
+    const snapshot: PersistedState = {
+      version: 1,
+      likes: state.likes,
+      history: state.history,
+      playlists: state.playlists,
+      tracks,
+      volume: state.volume,
+      repeat: state.repeat,
+      shuffle: state.shuffle,
+      style: state.style,
+      lyricsFont: state.lyricsFont,
+      lastTrackId: state.current?.id || null,
+      queueIds: state.queue.map((track) => track.id),
+      queueIndex: state.queueIndex,
+    };
+    savePersisted(snapshot);
+  }
+
+  /* ------------------------------ navigation ------------------------------ */
+
+  navigate = (route: Route, options: { replace?: boolean } = {}): void => {
+    const path = routeToPath(route);
+    if (window.location.pathname !== path) {
+      if (options.replace) window.history.replaceState(null, "", path);
+      else window.history.pushState(null, "", path);
+    }
+    this.setState({ route });
+  };
+
+  openArtist = (name: string): void => this.navigate({ view: "artist", id: name });
+  openPlaylist = (id: string): void => this.navigate({ view: "playlist", id });
+
+  setOverlay = (name: OverlayName, open: boolean): void => {
+    this.setState((state) => ({ overlays: { ...state.overlays, [name]: open } }));
+  };
+
+  openPlaylistPicker = (trackId: string): void => this.setState({ playlistPicker: { trackId } });
+  closePlaylistPicker = (): void => this.setState({ playlistPicker: { trackId: null } });
+
+  /* ------------------------------ toasts ------------------------------ */
+
+  toast = (message: string, tone: Toast["tone"] = "info"): void => {
+    const id = ++this.toastSeq;
+    this.setState((state) => ({ toasts: [...state.toasts.slice(-2), { id, message, tone }] }));
+    window.setTimeout(() => this.dismissToast(id), tone === "error" ? 5200 : 3200);
+  };
+
+  dismissToast = (id: number): void => {
+    this.setState((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) }));
+  };
+
+  /* ------------------------------ queue mechanics ------------------------------ */
+
+  private rebuildOrder(startIndex: number): void {
+    const { queue, shuffle } = this.state;
+    if (!shuffle || queue.length <= 1) {
+      this.order = null;
+      return;
+    }
+    const rest = queue.map((_, index) => index).filter((index) => index !== startIndex);
+    for (let i = rest.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [rest[i], rest[j]] = [rest[j], rest[i]];
+    }
+    this.order = [startIndex, ...rest];
+  }
+
+  /** Next/previous index; -1 means "stop" (end of queue with repeat off when auto-advancing). */
+  private stepIndex(direction: 1 | -1, auto: boolean): number {
+    const { queue, queueIndex, repeat } = this.state;
+    const length = queue.length;
+    if (length === 0 || queueIndex < 0) return -1;
+    if (length === 1) return auto && repeat !== "all" && repeat !== "one" ? -1 : 0;
+    if (this.order && this.order.length === length) {
+      const position = this.order.indexOf(queueIndex);
+      let nextPos = position + direction;
+      if (nextPos >= length) {
+        if (auto && repeat !== "all") return -1;
+        nextPos = 0;
+      }
+      if (nextPos < 0) {
+        if (auto && repeat !== "all") return -1;
+        nextPos = length - 1;
+      }
+      return this.order[nextPos];
+    }
+    let next = queueIndex + direction;
+    if (next >= length) {
+      if (auto && repeat !== "all") return -1;
+      next = 0;
+    }
+    if (next < 0) {
+      if (auto && repeat !== "all") return -1;
+      next = length - 1;
+    }
+    return next;
+  }
+
+  /** Replace the queue and start playing `startIndex` (or just load it). */
+  playQueue(tracks: Track[], startIndex = 0, options: { autoplay?: boolean } = {}): void {
+    const resolved = tracks.map((track) => this.remember(track));
+    if (resolved.length === 0) return;
+    const index = clamp(startIndex, 0, resolved.length - 1);
+    this.setState({ queue: resolved, queueIndex: index });
+    this.rebuildOrder(index);
+    this.load(resolved[index], options.autoplay !== false);
+    this.persist();
+  }
+
+  /** Play a single track within an optional context list. */
+  play(trackOrId: Track | string, context?: Track[], options: { autoplay?: boolean } = {}): void {
+    const track = typeof trackOrId === "string" ? this.registry.get(trackOrId) : this.remember(trackOrId);
+    if (!track) return;
+    const { queue, queueIndex, current } = this.state;
+
+    if (!context) {
+      const existingIndex = queue.findIndex((item) => item.id === track.id);
+      if (existingIndex >= 0) {
+        this.jumpTo(existingIndex, options);
+        return;
+      }
+      // Already the current track and not in a queue context: just toggle.
+      if (current && current.id === track.id) {
+        this.togglePlay();
+        return;
+      }
+      this.playQueue([track], 0, options);
+      return;
+    }
+
+    const list = context.map((item) => this.remember(item));
+    const index = Math.max(0, list.findIndex((item) => item.id === track.id));
+    const sameQueue =
+      queue.length === list.length && queue.every((item, position) => item.id === list[position].id) && index === queueIndex;
+    if (sameQueue && current && current.id === track.id) {
+      this.togglePlay();
+      return;
+    }
+    this.playQueue(list, index, options);
+  }
+
+  /** Play the track, or toggle playback when it is already the current one. */
+  toggleTrack(track: Track, context?: Track[]): void {
+    if (this.state.current?.id === track.id) this.togglePlay();
+    else this.play(track, context);
+  }
+
+  jumpTo(index: number, options: { autoplay?: boolean } = {}): void {
+    const { queue } = this.state;
+    if (index < 0 || index >= queue.length) return;
+    if (this.state.shuffle) this.rebuildOrder(index);
+    this.setState({ queueIndex: index });
+    this.load(queue[index], options.autoplay !== false);
+    this.persist();
+  }
+
+  private load(track: Track, autoplay: boolean): void {
+    const url = track.source === "local" ? track.localUrl : track.audioUrl;
+    this.loadToken += 1;
+    const token = this.loadToken;
+    this.retryCount = 0;
+    this.historyCounted = false;
+
+    if (!url) {
+      this.setState({ current: track, playing: false, buffering: false, playError: `"${track.title}" has no playable file.`, currentTime: 0, duration: track.duration || 0 });
+      return;
+    }
+
+    this.audio.pause();
+    this.audio.src = url;
+    this.audio.load();
+
+    const patch: Partial<AppState> = {
+      current: track,
+      currentTime: 0,
+      duration: track.duration || 0,
+      playError: null,
+      buffering: autoplay,
+      playing: false,
+    };
+    if (track.source === "local") {
+      const existing = this.registry.get(track.id);
+      if (existing && existing !== track) patch.queue = this.state.queue.map((item) => (item.id === track.id ? existing : item));
+    }
+    this.setState(patch);
+    this.updateMediaSession(track);
+    this.refreshAccent(track);
+    if (autoplay) this.safePlay(token);
+  }
+
+  private safePlay(token: number): void {
+    const promise = this.audio.play();
+    if (!promise) return;
+    promise
+      .then(() => {
+        if (token !== this.loadToken) return;
+      })
+      .catch((error: unknown) => {
+        if (token !== this.loadToken) return;
+        const name = (error as { name?: string })?.name;
+        if (name === "AbortError") return;
+        if (name === "NotAllowedError") {
+          this.setState({ buffering: false, playing: false });
+          this.toast("Your browser blocked autoplay — press play to start the music.", "info");
+          return;
+        }
+        // Other failures usually arrive through the audio `error` event too; handle them there.
+        if (!this.audio.error) this.handleAudioError();
+      });
+  }
+
+  private handleAudioError(): void {
+    const track = this.state.current;
+    if (!track) return;
+    const token = this.loadToken;
+
+    // Online streams: the proxy's upstream link may have expired. One silent retry.
+    if (track.source === "youtube" && this.retryCount < 1) {
+      this.retryCount += 1;
+      this.setState({ buffering: true, playError: null });
+      window.setTimeout(() => {
+        if (token !== this.loadToken) return;
+        this.audio.src = `${track.audioUrl}?retry=${Date.now()}`;
+        this.audio.load();
+        this.safePlay(token);
+      }, 300);
+      return;
+    }
+    this.failPlayback();
+  }
+
+  private failPlayback(): void {
+    const track = this.state.current;
+    if (!track) return;
+    const token = this.loadToken;
+    const message =
+      track.source === "youtube"
+        ? `"${track.title}" wouldn't stream from YouTube right now.`
+        : `"${track.title}" couldn't be played.`;
+    this.setState({ buffering: false, playing: false, playError: message });
+    this.toast(message, "error");
+
+    // Skip ahead after a short beat so one unavailable song never stalls the session.
+    if (this.state.queue.length > 1) {
+      window.setTimeout(() => {
+        if (token !== this.loadToken || !this.state.playError) return;
+        const nextIndex = this.stepIndex(1, false);
+        if (nextIndex >= 0 && nextIndex !== this.state.queueIndex) this.jumpTo(nextIndex);
+        else this.setState({ playError: null });
+      }, 1700);
+    }
+  }
+
+  private handleEnded(): void {
+    const { repeat, current } = this.state;
+    if (!current) return;
+    if (repeat === "one") {
+      this.audio.currentTime = 0;
+      this.safePlay(this.loadToken);
+      return;
+    }
+    const nextIndex = this.stepIndex(1, true);
+    if (nextIndex >= 0) {
+      this.jumpTo(nextIndex);
+    } else {
+      this.setState({ playing: false, buffering: false });
+      this.syncMediaState();
+    }
+  }
+
+  togglePlay = (): void => {
+    const { current, queue, queueIndex, playing, playError } = this.state;
+    if (!current) {
+      // Nothing loaded yet: start with the first queue item or the starter picks.
+      if (queue.length > 0) {
+        this.jumpTo(Math.max(0, queueIndex));
+        return;
+      }
+      const starters = this.tracks(STARTER_IDS);
+      if (starters.length > 0) this.playQueue(starters, 0);
+      return;
+    }
+    if (!this.audio.src || this.audio.error || playError) {
+      this.load(current, true);
+      return;
+    }
+    if (playing) {
+      this.audio.pause();
+    } else {
+      if (this.state.duration > 0 && this.audio.currentTime >= this.state.duration - 0.25) this.seek(0);
+      this.safePlay(this.loadToken);
+    }
+  };
+
+  pause = (): void => this.audio.pause();
+
+  next = (): void => {
+    const nextIndex = this.stepIndex(1, false);
+    if (nextIndex >= 0 && nextIndex !== this.state.queueIndex) this.jumpTo(nextIndex);
+    else if (this.state.queue.length === 1) this.jumpTo(0);
+  };
+
+  prev = (): void => {
+    if (this.state.queue.length <= 1 || this.audio.currentTime > 3) {
+      this.seek(0);
+      return;
+    }
+    const previousIndex = this.stepIndex(-1, false);
+    if (previousIndex >= 0) this.jumpTo(previousIndex);
+  };
+
+  seek = (seconds: number): void => {
+    const duration = this.state.duration || 0;
+    const target = clamp(seconds, 0, duration > 0 ? duration : Number.MAX_SAFE_INTEGER);
+    try {
+      this.audio.currentTime = target;
+      this.setState({ currentTime: target });
+    } catch {
+      /* seeking before metadata is ready is harmless to ignore */
+    }
+  };
+
+  setVolume = (value: number): void => {
+    const volume = clamp(value, 0, 1);
+    this.audio.volume = volume;
+    if (volume > 0 && this.audio.muted) this.audio.muted = false;
+    this.setState({ volume, muted: volume === 0 ? this.state.muted : false });
+    this.persist();
+  };
+
+  toggleMute = (): void => {
+    this.audio.muted = !this.audio.muted;
+    this.setState({ muted: this.audio.muted });
+  };
+
+  toggleShuffle = (): void => {
+    const shuffle = !this.state.shuffle;
+    this.setState({ shuffle });
+    this.rebuildOrder(Math.max(0, this.state.queueIndex));
+    this.persist();
+  };
+
+  cycleRepeat = (): void => {
+    const order: RepeatMode[] = ["off", "all", "one"];
+    const repeat = order[(order.indexOf(this.state.repeat) + 1) % order.length];
+    this.setState({ repeat });
+    this.persist();
+  };
+
+  setRepeat = (repeat: RepeatMode): void => {
+    this.setState({ repeat });
+    this.persist();
+  };
+
+  setStyle = (style: PlayerStyle): void => {
+    this.setState({ style });
+    this.persist();
+  };
+
+  setLyricsFont = (lyricsFont: LyricsFont): void => {
+    this.setState({ lyricsFont });
+    this.persist();
+  };
+
+  /* ------------------------------ queue editing ------------------------------ */
+
+  playNext = (track: Track): void => {
+    const item = this.remember(track);
+    const { queue, queueIndex, current } = this.state;
+    if (queue.length === 0) {
+      this.playQueue([item], 0);
+      return;
+    }
+    const without = queue.filter((entry) => entry.id !== item.id);
+    const currentId = current?.id || queue[queueIndex]?.id;
+    const currentPos = currentId ? without.findIndex((entry) => entry.id === currentId) : -1;
+    const insertAt = currentPos >= 0 ? currentPos + 1 : 0;
+    without.splice(insertAt, 0, item);
+    const newIndex = Math.max(0, without.findIndex((entry) => entry.id === currentId));
+    this.setState({ queue: without, queueIndex: newIndex });
+    this.rebuildOrder(newIndex);
+    this.persist();
+    this.toast(`"${item.title}" plays next`, "success");
+  };
+
+  addToQueue = (track: Track): void => {
+    const item = this.remember(track);
+    const { queue, queueIndex, current } = this.state;
+    if (queue.length === 0) {
+      this.playQueue([item], 0, { autoplay: false });
+      return;
+    }
+    if (queue.some((entry) => entry.id === item.id && entry !== current)) {
+      this.toast(`"${item.title}" is already in the queue`);
+      return;
+    }
+    const nextQueue = [...queue, item];
+    this.setState({ queue: nextQueue, queueIndex: Math.max(0, queueIndex) });
+    this.rebuildOrder(Math.max(0, queueIndex));
+    this.persist();
+    this.toast(`Added "${item.title}" to the queue`, "success");
+  };
+
+  removeFromQueue = (index: number): void => {
+    const { queue, queueIndex } = this.state;
+    if (index < 0 || index >= queue.length) return;
+    if (queue.length === 1) {
+      this.audio.pause();
+      this.audio.removeAttribute("src");
+      this.setState({ queue: [], queueIndex: -1, current: null, playing: false, buffering: false, currentTime: 0, duration: 0, playError: null });
+      this.order = null;
+      this.persist();
+      return;
+    }
+    const nextQueue = queue.filter((_, position) => position !== index);
+    if (index === queueIndex) {
+      const nextIndex = Math.min(index, nextQueue.length - 1);
+      this.setState({ queue: nextQueue, queueIndex: nextIndex });
+      this.rebuildOrder(nextIndex);
+      this.load(nextQueue[nextIndex], true);
+      this.persist();
+    } else {
+      const nextIndex = index < queueIndex ? queueIndex - 1 : queueIndex;
+      this.setState({ queue: nextQueue, queueIndex: nextIndex });
+      this.rebuildOrder(nextIndex);
+      this.persist();
+    }
+  };
+
+  clearQueue = (): void => {
+    const { current } = this.state;
+    this.setState({ queue: current ? [current] : [], queueIndex: current ? 0 : -1 });
+    this.rebuildOrder(0);
+    this.persist();
+    this.toast("Queue cleared — keeping the song that's playing");
+  };
+
+  moveInQueue = (from: number, to: number): void => {
+    const { queue, queueIndex } = this.state;
+    if (from === to || from < 0 || to < 0 || from >= queue.length || to >= queue.length) return;
+    const currentId = queue[queueIndex]?.id;
+    const next = [...queue];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    const nextIndex = currentId ? Math.max(0, next.findIndex((entry) => entry.id === currentId)) : Math.max(0, queueIndex);
+    this.setState({ queue: next, queueIndex: nextIndex });
+    this.rebuildOrder(nextIndex);
+    this.persist();
+  };
+
+  /* ------------------------------ likes ------------------------------ */
+
+  isLiked = (id: string | null | undefined): boolean => Boolean(id && this.state.likes.includes(id));
+
+  toggleLike = (trackOrId: Track | string): void => {
+    const track = typeof trackOrId === "string" ? this.registry.get(trackOrId) : trackOrId;
+    if (!track) return;
+    const id = track.id;
+    const wasLiked = this.state.likes.includes(id);
+    if (!wasLiked) this.remember(track);
+    this.setState((state) => ({
+      likes: wasLiked ? state.likes.filter((item) => item !== id) : [id, ...state.likes],
+      userTracks: wasLiked ? state.userTracks : { ...state.userTracks, ...(this.isBuiltIn(track) ? {} : { [id]: track }) },
+    }));
+    this.persist();
+    this.toast(wasLiked ? `Removed "${track.title}" from Liked songs` : `Added "${track.title}" to Liked songs`, wasLiked ? "info" : "success");
+  };
+
+  likedTracks = (): Track[] => this.tracks(this.state.likes);
+
+  historyTracks = (): Track[] =>
+    this.state.history.map((entry) => this.registry.get(entry.trackId)).filter((track): track is Track => Boolean(track));
+
+  /* ------------------------------ playlists ------------------------------ */
+
+  createPlaylist = (name: string, description = "", trackIds: string[] = []): Playlist => {
+    const playlist: Playlist = {
+      id: uid("pl"),
+      name: name.trim() || "New playlist",
+      description: description.trim(),
+      trackIds: [...new Set(trackIds)],
+      createdAt: Date.now(),
+      accent: ARTIST_ACCENTS[Math.floor(Math.random() * ARTIST_ACCENTS.length)],
+    };
+    this.setState((state) => ({ playlists: [playlist, ...state.playlists] }));
+    this.persist();
+    return playlist;
+  };
+
+  deletePlaylist = (id: string): void => {
+    const playlist = this.state.playlists.find((item) => item.id === id);
+    this.setState((state) => ({ playlists: state.playlists.filter((item) => item.id !== id) }));
+    this.persist();
+    if (playlist) this.toast(`Deleted "${playlist.name}"`);
+  };
+
+  addToPlaylist = (playlistId: string, trackOrIds: Track | string | Array<Track | string>): void => {
+    const playlist = this.state.playlists.find((item) => item.id === playlistId);
+    if (!playlist) return;
+    const items = Array.isArray(trackOrIds) ? trackOrIds : [trackOrIds];
+    const added: string[] = [];
+    for (const item of items) {
+      const track = typeof item === "string" ? this.registry.get(item) : this.remember(item);
+      if (track && !playlist.trackIds.includes(track.id) && !added.includes(track.id)) added.push(track.id);
+    }
+    if (added.length === 0) {
+      this.toast(`Already in "${playlist.name}"`);
+      return;
+    }
+    this.setState((state) => ({
+      playlists: state.playlists.map((item) => (item.id === playlistId ? { ...item, trackIds: [...item.trackIds, ...added] } : item)),
+    }));
+    this.persist();
+    this.toast(`Added to "${playlist.name}"`, "success");
+  };
+
+  removeFromPlaylist = (playlistId: string, trackId: string): void => {
+    this.setState((state) => ({
+      playlists: state.playlists.map((item) =>
+        item.id === playlistId ? { ...item, trackIds: item.trackIds.filter((id) => id !== trackId) } : item,
+      ),
+    }));
+    this.persist();
+  };
+
+  renamePlaylist = (playlistId: string, name: string, description?: string): void => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    this.setState((state) => ({
+      playlists: state.playlists.map((item) =>
+        item.id === playlistId ? { ...item, name: trimmed, description: description ?? item.description } : item,
+      ),
+    }));
+    this.persist();
+  };
+
+  /* ------------------------------ local files ------------------------------ */
+
+  importFiles = async (files: File[]): Promise<{ imported: number; failed: number }> => {
+    const outcome = await importLocalFiles(files);
+    if (outcome.tracks.length > 0) {
+      for (const track of outcome.tracks) this.registry.set(track.id, track);
+      this.setState((state) => ({ localTracks: [...state.localTracks, ...outcome.tracks] }));
+      this.toast(
+        outcome.tracks.length === 1 ? `Imported "${outcome.tracks[0].title}"` : `Imported ${outcome.tracks.length} files`,
+        "success",
+      );
+    }
+    for (const failure of outcome.failed.slice(0, 3)) {
+      this.toast(`${failure.name}: ${failure.reason}`, "error");
+    }
+    return { imported: outcome.tracks.length, failed: outcome.failed.length };
+  };
+
+  removeLocalTrack = (id: string): void => {
+    const track = this.registry.get(id);
+    if (!track || track.source !== "local") return;
+    const { queue, queueIndex, current, playing } = this.state;
+    const wasCurrent = current?.id === id;
+    let nextQueue = queue.filter((item) => item.id !== id);
+    let nextIndex = queueIndex;
+
+    if (wasCurrent) {
+      this.audio.pause();
+      if (nextQueue.length > 0) {
+        nextIndex = clamp(Math.min(queueIndex, nextQueue.length - 1), 0, nextQueue.length - 1);
+        this.setState({ queue: nextQueue, queueIndex: nextIndex });
+        this.rebuildOrder(nextIndex);
+        this.load(nextQueue[nextIndex], playing);
+      } else {
+        nextIndex = -1;
+        this.audio.removeAttribute("src");
+        this.order = null;
+        this.setState({
+          queue: [],
+          queueIndex: -1,
+          current: null,
+          playing: false,
+          buffering: false,
+          currentTime: 0,
+          duration: 0,
+          playError: null,
+        });
+      }
+    } else {
+      const removedBefore = queue.findIndex((item) => item.id === id) < queueIndex;
+      nextIndex = removedBefore ? Math.max(0, queueIndex - 1) : queueIndex;
+      this.setState({ queue: nextQueue, queueIndex: nextQueue.length ? nextIndex : -1 });
+      this.rebuildOrder(Math.max(0, nextIndex));
+    }
+
+    this.registry.delete(id);
+    this.lyricsCache.delete(id);
+    this.setState((state) => ({
+      localTracks: state.localTracks.filter((item) => item.id !== id),
+      likes: state.likes.filter((item) => item !== id),
+      playlists: state.playlists.map((playlist) => ({ ...playlist, trackIds: playlist.trackIds.filter((item) => item !== id) })),
+    }));
+    void removeLocalRecord(id);
+    this.persist();
+    this.toast(`Removed "${track.title}" from your library`);
+  };
+
+  /* ------------------------------ accent colour ------------------------------ */
+
+  private refreshAccent(track: Track): void {
+    const art = coverOf(track);
+    // Local files without embedded art get a stable colour derived from the title.
+    const fallbackTuple = ARTIST_ACCENTS[(track.title.length + track.artist.length) % ARTIST_ACCENTS.length].match(/\w\w/g) || ["f2", "a8", "5c"];
+    const fallbackRgb = fallbackTuple.map((hex) => parseInt(hex, 16)).join(", ");
+    const fallback: AccentPair = { a: fallbackRgb, b: "255, 106, 122", css: `rgb(${fallbackRgb})`, css2: "rgb(255, 106, 122)" };
+    const immediate = peekAccent(art) || (art ? null : fallback);
+    if (immediate) {
+      this.setState({ accent: immediate });
+      return;
+    }
+    extractAccent(art, DEFAULT_ACCENT).then((pair) => {
+      if (this.state.current?.id !== track.id) return;
+      this.setState({ accent: pair });
+    });
+  }
+
+  /* ------------------------------ lyrics ------------------------------ */
+
+  /** Cached lyrics for a track; `fetcher` performs the lookup (injected to keep this module UI-agnostic). */
+  getLyrics(track: Track, fetcher: (track: Track, signal?: AbortSignal) => Promise<LyricsResult>): Promise<LyricsResult> {
+    const cached = this.lyricsCache.get(track.id);
+    if (cached) return Promise.resolve(cached);
+    const inflight = this.lyricsInflight.get(track.id);
+    if (inflight) return inflight;
+    const job = fetcher(track)
+      .then((result) => {
+        this.lyricsCache.set(track.id, result);
+        this.lyricsInflight.delete(track.id);
+        return result;
+      })
+      .catch((error: unknown) => {
+        this.lyricsInflight.delete(track.id);
+        throw error;
+      });
+    this.lyricsInflight.set(track.id, job);
+    return job;
+  }
+
+  peekLyrics(trackId: string | null | undefined): LyricsResult | undefined {
+    return trackId ? this.lyricsCache.get(trackId) : undefined;
+  }
+
+  activeLyricLine(trackId: string | null | undefined): LyricLine | undefined {
+    const result = this.peekLyrics(trackId);
+    if (!result || result.lines.length === 0) return undefined;
+    const ms = this.state.currentTime * 1000;
+    let low = 0;
+    let high = result.lines.length - 1;
+    if (ms < result.lines[0].time) return undefined;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (result.lines[mid].time <= ms) low = mid;
+      else high = mid - 1;
+    }
+    return result.lines[low];
+  }
+}
+
+export const store = new PlayerStore();
+
+export function useStore<T>(selector: (state: AppState) => T): T {
+  return useSyncExternalStore(store.subscribe, () => selector(store.getState()), () => selector(store.getState()));
+}

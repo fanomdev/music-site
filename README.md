@@ -9,9 +9,11 @@
 </p>
 
 <h1 align="center">Side B / Music Site</h1>
-<p align="center"><strong>A Freefield music app: a full song from a style description and optional lyrics.</strong></p>
+<p align="center"><strong>A liquid-glass music player for your own files and YouTube Music, plus a Freefield music app.</strong></p>
 
 <p align="center">
+  <a href="#side-b-player"><b>Player</b></a> ·
+  <a href="#deploy"><b>Deploy</b></a> ·
   <a href="#use-cases"><b>Use cases</b></a> ·
   <a href="https://github.com/fanomdev/music-site"><b>Repository</b></a> ·
   <a href="https://github.com/fanomdev"><b>More by FANOM</b></a>
@@ -36,7 +38,6 @@
 
 Side B is the same YouTube Music a million tabs already give you, re-cut as an object that moves. The interface is liquid glass — translucent, refractive, always in motion — built as a web app with GPU-driven effects, then wrapped as an Android app via Bubblewrap's Trusted Web Activity for a store-installable PWA. One codebase, two front doors, zero compromise on the feel of the glass.
 
-
 An [AI](https://github.com/fanomdev)-powered music app built on the
 [Freefield](https://github.com/fanomdev) stack — an open-source,
 open-weights pipeline for generative media.
@@ -49,8 +50,137 @@ Freefield is deliberately simple: every app is one folder, every model is
 open weights, and everything runs locally. This folder is the music app,
 extracted from the wider Freefield monorepo.
 
-## Run
+## Freefield Run
 
 Requires [Freefield](https://github.com/fanomdev) + ComfyUI with the models
 referenced in `workflow.api.json`. Drop this folder into Freefield's `apps/`
 directory and it shows up as an available app.
+
+---
+
+<h2 id="side-b-player">Side B player</h2>
+
+The same folder is also a complete, self-hostable music player:
+
+- **Local library** — import your own audio files; they stay in your browser (IndexedDB), nothing is uploaded.
+- **Online search and playback** — search YouTube Music and stream tracks through the API proxy. No account or API key is needed.
+- **Synced lyrics** — word-by-word or line-by-line lyrics from six open sources (lrc.red, LRCLIB, LyricsPlus, Better Lyrics, Unison, SimpMusic), with a selectable lyrics font (Settings).
+- **Liquid glass UI** — flow / player / lyrics / cover-flow styles, a glass dock and mini player, installable as a PWA (`public/sw.js`, `public/manifest.webmanifest`).
+
+### Run locally
+
+Requires Node.js 20 or newer.
+
+```bash
+npm install
+npm run dev          # http://localhost:5173 — Express API + Vite dev server
+```
+
+Production build served by the local Node server:
+
+```bash
+npm run build        # tsc --noEmit && vite build → dist/
+npm start            # http://localhost:4173 (set PORT to change)
+```
+
+### Layout
+
+| Path | What it is |
+| --- | --- |
+| `src/` | React + TypeScript frontend (views, state store, liquid-glass styles) |
+| `server/` | Local Express API + dev middleware (`/api/*`, static `dist/` in production) |
+| `shared/` | InnerTube (YouTube Music) and lyrics resolvers — Web APIs only, shared by Node and Workers |
+| `worker/` | Cloudflare Worker exposing the same `/api/*` routes for production |
+| `public/` | PWA manifest, service worker, icons and logos |
+| `dist/` | Production build output (generated, not committed) |
+| `docs/`, `app.json`, `workflow.api.json` | Freefield app metadata and artwork |
+
+<h2 id="deploy">Deploy</h2>
+
+The hosted setup is split in two: static frontend on **Vercel**, API on **Cloudflare Workers**.
+
+### 1. Backend — Cloudflare Worker
+
+```bash
+npx wrangler login               # or set CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
+npm run worker:deploy            # deploys worker/index.mjs as "sideb-api"
+```
+
+`wrangler.toml` sets `name = "sideb-api"` and `workers_dev = true`, so it is published at
+`https://sideb-api.<your-workers-subdomain>.workers.dev`. The Worker needs no secrets or
+bindings. Routes:
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/health` | Status and version |
+| `GET /api/search?q=&limit=` | YouTube Music song search |
+| `GET /api/track/:videoId` | Track metadata |
+| `GET /api/stream/:videoId?itag=` | Audio proxy; forwards `Range` requests (206) to googlevideo |
+| `GET /api/cover/:videoId` | Cover art, cached at the edge for 6 hours |
+| `GET /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=` | Lyrics from the six providers |
+
+Local Worker development (no Cloudflare account needed):
+
+```bash
+npm run worker:dev               # http://127.0.0.1:8787
+```
+
+Every response carries `Access-Control-Allow-Origin: *` so the Worker also works when called
+cross-origin directly.
+
+### 2. Frontend — Vercel
+
+`vercel.json` builds the Vite app (`npm run build` → `dist/`) and rewrites `/api/*` to the
+deployed Worker, so the browser only ever talks to one origin. It also provides the SPA
+fallback to `/index.html` and immutable caching for hashed assets.
+
+Current production Worker URL (used in `vercel.json`):
+
+```
+https://sideb-api.fanomdev.workers.dev
+```
+
+If you deploy the Worker under a different name or workers.dev subdomain, update the
+destination in `vercel.json` (or the Vercel project's Rewrite rules) to match.
+
+Deploy with the Vercel CLI or by importing the repository into Vercel:
+
+```bash
+vercel --prod                    # first run links/creates the project
+```
+
+No environment variables are required. Vercel project settings, if entered manually:
+framework **Vite**, build command `npm run build`, output directory `dist`.
+
+### How streaming works
+
+Audio URLs are resolved on demand through YouTube's InnerTube player endpoint (VISIONOS
+client, falling back to IOS) and proxied with byte ranges preserved, so seeking works. When
+googlevideo rejects a link (403/410 — expired URL or a visitor session limited to the first
+~1 MiB), the API fetches a fresh visitor token and re-resolves, retrying up to twice. Nothing
+is stored server-side; the API is a stateless proxy. Not affiliated with or endorsed by YouTube.
+
+### Notes
+
+- The local Node server (`npm run dev` / `npm start`) and the Worker share the same code in
+  `shared/`; change it once and both pick it up.
+- In `server/index.mjs` only, DNS prefers IPv6 on dual-stack machines so InnerTube calls and
+  audio fetches leave from the same address (googlevideo URLs are IP-bound). Workers handles
+  egress itself.
+- **YouTube bot check on datacenter IPs** — Cloudflare Workers egress from datacenter
+  addresses, and YouTube intermittently answers player calls with
+  `LOGIN_REQUIRED: Sign in to confirm you’re not a bot` (roughly 1 in 3 requests, in bursts).
+  The Worker retries three times with a fresh visitor token; tracks that do resolve stay
+  cached per isolate for about 30 minutes.
+- **Optional signed-in cookie** — if playback from the Worker is blocked for you, set a
+  YouTube cookie as a Worker secret (never committed):
+
+  ```bash
+  npx wrangler secret put YT_COOKIE     # paste the Cookie header value of a signed-in youtube.com session
+  ```
+
+  The Worker forwards `YT_COOKIE` to InnerTube player/visitor calls (`setSessionCookie` in
+  `shared/innertube.mjs`). Locally, the same value can be exported as `YT_COOKIE` before
+  `npm run dev`. Without it the API stays anonymous.
+- Secrets are never required or committed. `.gitignore` excludes `.env*`, `.vercel/`,
+  `.wrangler/` and `.dev.vars`.

@@ -1,0 +1,11 @@
+name = "sideb-api"
+main = "worker/index.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = true
+preview_urls = false
+
+# Static assets are served by Vercel (see vercel.json); this Worker only handles /api/*.
+# No secrets or bindings are required: InnerTube and the lyrics providers are keyless.
+
+[observability]
+enabled = true
