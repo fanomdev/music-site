@@ -178,6 +178,7 @@ interface ServerLyricsBody {
   instrumental?: boolean;
   sourceUrl?: string;
   match?: number;
+  duration?: number;
 }
 
 interface ServerResponse {
@@ -209,6 +210,7 @@ function normaliseRemote(body: ServerLyricsBody): LyricsResult {
       instrumental: Boolean(body.instrumental),
       sourceUrl: body.sourceUrl,
       match: body.match,
+      duration: typeof body.duration === "number" && body.duration > 0 ? body.duration : undefined,
     };
   }
 
@@ -221,6 +223,7 @@ function normaliseRemote(body: ServerLyricsBody): LyricsResult {
     instrumental: Boolean(body.instrumental),
     sourceUrl: body.sourceUrl,
     match: body.match,
+    duration: typeof body.duration === "number" && body.duration > 0 ? body.duration : undefined,
   };
 }
 

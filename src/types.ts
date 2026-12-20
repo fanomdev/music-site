@@ -55,6 +55,8 @@ export interface LyricsResult {
   instrumental: boolean;
   sourceUrl?: string;
   match?: number;
+  /** Length in seconds of the recording the lyric timestamps were written for, when the source reports it. */
+  duration?: number;
   /** True when lyrics were read locally (.lrc sidecar or embedded tag). */
   local?: boolean;
 }

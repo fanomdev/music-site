@@ -229,10 +229,11 @@ function finaliseLines(lines, durationSec) {
   };
 }
 
-function makeCandidate({ provider, meta, lines, sync, language, instrumental = false, sourceUrl }) {
+function makeCandidate({ provider, meta, lines, sync, language, instrumental = false, sourceUrl, durationTrusted = false }) {
   const normalised = finaliseLines(lines, meta.duration);
   const requestedSync = sync || normalised.sync;
   const effectiveSync = requestedSync === "word" && normalised.sync !== "word" ? "line" : requestedSync;
+  const duration = Number(meta.duration) || 0;
   return {
     provider,
     providerLabel: PROVIDER_LABEL[provider] || provider,
@@ -243,7 +244,11 @@ function makeCandidate({ provider, meta, lines, sync, language, instrumental = f
     title: meta.title || "",
     artist: meta.artist || "",
     album: meta.album || "",
-    duration: Number(meta.duration) || 0,
+    duration,
+    // True when the source reported the length its timestamps were authored for (e.g. LRCLIB's
+    // track duration, a TTML <body dur>). False when `duration` is just the requested length,
+    // which says nothing about how slowed / sped up the lyric timing is.
+    durationTrusted: Boolean(durationTrusted) && duration > 0,
     isrc: meta.isrc || null,
     instrumental,
     sourceUrl: sourceUrl || null,
@@ -287,6 +292,8 @@ export function parseTtml(xml) {
   if (!xml || typeof xml !== "string" || !/<p\b/i.test(xml)) return null;
 
   const lang = xml.match(/<tt\b[^>]*\bxml:lang\s*=\s*["']([^"']+)["']/i)?.[1] || null;
+  const bodyTag = xml.match(/<body\b([^>]*)>/i);
+  const bodyDurationMs = bodyTag ? parseTimeToMs(attrByLocalName(parseAttrs(bodyTag[1]), "dur")) : null;
   const body = xml.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i)?.[1] || xml;
   const lines = [];
   const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
@@ -351,7 +358,9 @@ export function parseTtml(xml) {
 
   if (!lines.length) return null;
   const ordered = lines.every((line) => line.time == null) ? lines : [...lines].sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
-  return { lines: ordered, language: lang };
+  // TTML <body dur="..."> names the length of the recording the timing was authored for.
+  const duration = bodyDurationMs > 0 ? bodyDurationMs / 1000 : null;
+  return { lines: ordered, language: lang, duration };
 }
 
 /* ------------------------------------------------------------------ */
@@ -509,10 +518,11 @@ async function sourceLrcRed(q) {
     candidates: [
       makeCandidate({
         provider: "lrc.red",
-        meta: { ...q, duration: q.duration || 0 },
+        meta: { ...q, duration: parsed.duration || q.duration || 0 },
         lines: parsed.lines,
         language: parsed.language,
         sourceUrl: `https://lrc.red/s/${q.isrc}.ttml`,
+        durationTrusted: Boolean(parsed.duration),
       }),
     ],
   };
@@ -565,6 +575,7 @@ async function sourceLrclib(q) {
         sync: parsed.sync,
         instrumental: Boolean(item.instrumental),
         sourceUrl: `https://lrclib.net/api/get/${item.id}`,
+        durationTrusted: duration > 0,
       }),
     );
   }
@@ -641,6 +652,7 @@ async function sourceLyricsPlus(q) {
         sync: parsed.sync,
         language: json.language || null,
         sourceUrl: url,
+        durationTrusted: Number(md.totalDuration) > 0,
       }),
     ],
   };
@@ -691,11 +703,17 @@ async function sourceBetterLyrics(q) {
     candidates: [
       makeCandidate({
         provider: "betterlyrics",
-        meta: { ...q, title: json.title || q.title, artist: json.artist || q.artist },
+        meta: {
+          ...q,
+          title: json.title || q.title,
+          artist: json.artist || q.artist,
+          duration: parsed.duration || q.duration || 0,
+        },
         lines: parsed.lines,
         sync: json.ttml ? "word" : sync || parsed.sync,
         language: json.language || parsed.language || null,
         sourceUrl,
+        durationTrusted: Boolean(parsed.duration),
       }),
     ],
   };
@@ -803,6 +821,7 @@ async function sourceSimpMusic(q) {
         lines: parsed.lines,
         sync: sync || parsed.sync,
         sourceUrl: url,
+        durationTrusted: Number(item.durationSeconds) > 0,
       }),
     ],
   };
@@ -820,6 +839,62 @@ const SOURCES = [
   ["unison", sourceUnison],
   ["simpmusic", sourceSimpMusic],
 ];
+
+/**
+ * Length in seconds of the recording the chosen lyric timestamps were authored for.
+ *
+ * Slowed / sped-up uploads are longer or shorter than the original recording, so the player
+ * needs this length to re-time the lyrics. The winner often knows it (LRCLIB entry duration,
+ * SimpMusic durationSeconds, TTML body dur), but some sources only echo back the requested
+ * length. In that case borrow the length from the other providers' own metadata for the same
+ * song: each provider gets one vote per duration, so a source with many duplicate entries
+ * cannot drown out the rest, and the most-agreed length wins.
+ */
+function timingDurationFor(best, pool) {
+  if (best.durationTrusted && best.duration > 0) return best.duration;
+
+  // Each provider votes with the duration it lists for this song most often (a provider can
+  // return several editions: original, radio edit, remix). Then the duration most providers
+  // agree on wins; the total number of entries listing it breaks ties.
+  const byProvider = new Map();
+  for (const candidate of pool) {
+    if (!candidate.durationTrusted || !(candidate.duration > 0)) continue;
+    if (textMatch(best.title, candidate.title) < 0.8) continue;
+    if (best.artist && candidate.artist && artistMatch(best.artist, candidate.artist) < 0.5) continue;
+    const seconds = Math.round(candidate.duration);
+    if (!byProvider.has(candidate.provider)) byProvider.set(candidate.provider, new Map());
+    const counts = byProvider.get(candidate.provider);
+    counts.set(seconds, (counts.get(seconds) || 0) + 1);
+  }
+
+  const providerVotes = new Map();
+  const entryCounts = new Map();
+  for (const counts of byProvider.values()) {
+    let pick = 0;
+    let pickCount = 0;
+    for (const [seconds, count] of counts) {
+      entryCounts.set(seconds, (entryCounts.get(seconds) || 0) + count);
+      if (count > pickCount) {
+        pick = seconds;
+        pickCount = count;
+      }
+    }
+    if (pick) providerVotes.set(pick, (providerVotes.get(pick) || 0) + 1);
+  }
+
+  let anchor = 0;
+  let anchorVotes = 0;
+  let anchorEntries = 0;
+  for (const [seconds, votes] of providerVotes) {
+    const entries = entryCounts.get(seconds) || 0;
+    if (votes > anchorVotes || (votes === anchorVotes && entries > anchorEntries)) {
+      anchor = seconds;
+      anchorVotes = votes;
+      anchorEntries = entries;
+    }
+  }
+  return anchor || best.duration;
+}
 
 function cacheKey(q) {
   return [q.title, q.artist, q.album, q.duration, q.videoId, q.isrc].map((v) => String(v || "").toLowerCase()).join("|");
@@ -925,7 +1000,7 @@ export async function resolveLyrics(inputMeta = {}) {
         title: best.title,
         artist: best.artist,
         album: best.album,
-        duration: best.duration,
+        duration: timingDurationFor(best, pool),
         isrc: best.isrc,
         instrumental: best.instrumental,
         sourceUrl: best.sourceUrl,

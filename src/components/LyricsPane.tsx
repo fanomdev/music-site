@@ -40,7 +40,15 @@ export function LyricsPane({ track, align = "left", variant = "side", className,
 
   const lines: LyricLine[] = result?.lines || [];
   const timed = Boolean(result && (result.sync === "line" || result.sync === "word") && lines.length > 0);
-  const positionMs = currentTime * 1000;
+
+  // Slowed / sped-up uploads are a different length from the recording the lyric timestamps were
+  // written for. Map playback time onto the lyric source's timeline by their duration ratio so
+  // lines and words stay in step (e.g. a 1.25x-long "slowed + reverb" version scales by 1.25).
+  const lyricDuration = result?.duration && result.duration > 0 ? result.duration : 0;
+  const playbackDuration = duration > 0 ? duration : track?.duration && track.duration > 0 ? track.duration : 0;
+  const rawScale = lyricDuration > 0 && playbackDuration > 0 ? playbackDuration / lyricDuration : 1;
+  const timeScale = rawScale >= 0.5 && rawScale <= 2.5 && Math.abs(rawScale - 1) >= 0.03 ? rawScale : 1;
+  const positionMs = (currentTime * 1000) / timeScale;
   const activeIndex = useMemo(() => (timed ? activeLineIndex(lines, positionMs) : -1), [timed, lines, positionMs]);
 
   // A new track starts from the top.
@@ -131,7 +139,7 @@ export function LyricsPane({ track, align = "left", variant = "side", className,
 
   const handleSeek = (line: LyricLine) => {
     if (!timed) return;
-    store.seek(line.time / 1000);
+    store.seek((line.time * timeScale) / 1000);
     onSeek?.();
   };
 
