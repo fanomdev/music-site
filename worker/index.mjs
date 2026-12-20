@@ -200,15 +200,19 @@ async function handleStream(videoId, url, request) {
 
     return new Response(upstream.body, { status: upstream.status, headers });
   } catch (error) {
-    const status = error instanceof PlaybackError ? (error.code === "LOGIN_REQUIRED" ? 403 : 502) : 502;
-    const message =
-      error instanceof PlaybackError && error.code === "LOGIN_REQUIRED"
-        ? "YouTube asked for a sign-in for this track. Pick another version or try the next song."
-        : error instanceof PlaybackError
-          ? error.message
-          : "The stream could not be resolved right now.";
+    const throttled = error instanceof PlaybackError && error.code === "LOGIN_REQUIRED";
+    const status = error instanceof PlaybackError ? (throttled ? 503 : 502) : 502;
+    const message = throttled
+      ? "YouTube is busy for this track right now. Pick another version or try the next song."
+      : error instanceof PlaybackError
+        ? error.message
+        : "The stream could not be resolved right now.";
     return json(
-      { error: error?.code || "STREAM_UNAVAILABLE", message, detail: error?.message || String(error) },
+      {
+        error: throttled ? "STREAM_BUSY" : error?.code || "STREAM_UNAVAILABLE",
+        message,
+        detail: throttled ? "YouTube temporarily refused the stream." : error?.message || String(error),
+      },
       status,
     );
   }

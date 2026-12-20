@@ -458,7 +458,7 @@ function SettingsPanel() {
         <h3>Playing music</h3>
         <p>
           <b>Local files</b> play straight from this browser's storage. <b>YouTube Music</b> tracks are searched and resolved server-side through the InnerTube
-          API using its visionOS / iOS clients (no account or sign-in involved) and streamed through this local server. Some tracks are region- or login-locked — Side B tells
+          API using its visionOS / iOS clients (no account needed) and streamed through this local server. Some tracks are region-locked or unavailable — Side B tells
           you and moves on. Online catalogs such as Monochrome and Apple Music previews are not scraped; Side B relies on its own resolver. Thanks to the
           Monochrome and SimpMusic projects for documenting the InnerTube and lyrics endpoints.
         </p>

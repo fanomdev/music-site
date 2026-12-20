@@ -406,11 +406,13 @@ export async function resolveAudio(videoId, { itag, force = false } = {}) {
   }
   if (player.status !== "OK" || player.audio.length === 0) {
     const code = player.status === "LOGIN_REQUIRED" ? "LOGIN_REQUIRED" : player.status === "ERROR" ? "UNAVAILABLE" : player.status;
-    throw new PlaybackError(
-      code,
-      player.statusReason || "This track cannot be streamed right now.",
-      player.status,
-    );
+    // YouTube's LOGIN_REQUIRED covers both genuine age/region gates and its datacenter bot check
+    // ("Sign in to confirm you're not a bot"). Keep that wording out of user-facing messages.
+    const message =
+      player.status === "LOGIN_REQUIRED"
+        ? "YouTube is busy for this track right now."
+        : player.statusReason || "This track cannot be streamed right now.";
+    throw new PlaybackError(code, message, player.status);
   }
 
   let chosen = null;
@@ -475,29 +477,30 @@ function userAgentForUrl(url) {
 /**
  * Resolve an audio stream and open the upstream request for the audio proxy.
  *
- * Retries up to twice before giving up:
+ * Retries up to three times before giving up:
  *  - googlevideo answered 403/410: the URL expired early, or the visitor session only allows the
  *    first ~1 MiB of the file;
- *  - the player call failed or answered with a sign-in / bot challenge (LOGIN_REQUIRED, UNAVAILABLE).
+ *  - the player call failed or got a throttle/bot challenge (LOGIN_REQUIRED, UNAVAILABLE).
  * Both are cleared by dropping the visitor token, fetching a fresh one and forcing a new player response.
  */
 export async function openStream(videoId, { itag, range } = {}) {
   let lastError = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  const attempts = 4;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (attempt > 0) {
       await refreshVisitor();
-      await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 300 * attempt + Math.floor(Math.random() * 150)));
     }
     try {
       const resolved = await resolveAudio(videoId, { itag, force: attempt > 0 });
       const upstream = await fetchUpstreamAudio(resolved.url, range);
       if (upstream.status !== 403 && upstream.status !== 410) return { resolved, upstream };
       await upstream.body?.cancel().catch(() => {});
-      if (attempt === 2) return { resolved, upstream };
+      if (attempt === attempts - 1) return { resolved, upstream };
     } catch (error) {
       if (!(error instanceof PlaybackError) || error.code === "INVALID_VIDEO") throw error;
       lastError = error;
-      if (attempt === 2) throw error;
+      if (attempt === attempts - 1) throw error;
     }
   }
   throw lastError || new PlaybackError("STREAM_UNAVAILABLE", "The stream could not be resolved right now.");
