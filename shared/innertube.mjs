@@ -489,7 +489,7 @@ export async function openStream(videoId, { itag, range } = {}) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (attempt > 0) {
       await refreshVisitor();
-      await new Promise((resolve) => setTimeout(resolve, 300 * attempt + Math.floor(Math.random() * 150)));
+      await new Promise((resolve) => setTimeout(resolve, 350 * attempt + Math.floor(Math.random() * 200)));
     }
     try {
       const resolved = await resolveAudio(videoId, { itag, force: attempt > 0 });

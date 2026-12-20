@@ -659,8 +659,12 @@ export class PlayerStore {
     if (!track) return;
     const token = this.loadToken;
 
-    // Online streams: the proxy's upstream link may have expired. One silent retry.
-    if (track.source === "youtube" && this.retryCount < 1) {
+    // Online streams: the proxy can answer "busy" for a moment when YouTube throttles its
+    // datacenter address (or the upstream link expired). Retry silently a few times, each as a
+    // fresh request with a little more wait, before giving up on the track.
+    const retryDelays = [400, 900, 1600, 2400];
+    if (track.source === "youtube" && this.retryCount < retryDelays.length) {
+      const delay = retryDelays[this.retryCount];
       this.retryCount += 1;
       this.setState({ buffering: true, playError: null });
       window.setTimeout(() => {
@@ -668,7 +672,7 @@ export class PlayerStore {
         this.audio.src = `${track.audioUrl}?retry=${Date.now()}`;
         this.audio.load();
         this.safePlay(token);
-      }, 300);
+      }, delay);
       return;
     }
     this.failPlayback();
