@@ -64,7 +64,8 @@ The same folder is also a complete, self-hostable music player:
 
 - **Local library** — import your own audio files; they stay in your browser (IndexedDB), nothing is uploaded.
 - **Online search and playback** — search YouTube Music and stream tracks through the API proxy. No account or API key is needed.
-- **Synced lyrics** — word-by-word or line-by-line lyrics from six open sources (lrc.red, LRCLIB, LyricsPlus, Better Lyrics, Unison, SimpMusic), with a selectable lyrics font (Settings).
+- **Synced lyrics** — word-by-word or line-by-line lyrics from six open sources (lrc.red, LRCLIB, LyricsPlus, Better Lyrics, Unison, SimpMusic), with a selectable lyrics provider and lyrics font (Settings). Re-timed automatically for slowed / sped-up uploads.
+- **Downloadable songs** — save any online or local track to your device as an audio file (Download in the track's ⋯ menu or the Now playing header).
 - **Liquid glass UI** — flow / player / lyrics / cover-flow styles, a glass dock and mini player, installable as a PWA (`public/sw.js`, `public/manifest.webmanifest`).
 
 ### Run locally
@@ -117,7 +118,7 @@ bindings. Routes:
 | `GET /api/track/:videoId` | Track metadata |
 | `GET /api/stream/:videoId?itag=` | Audio proxy; forwards `Range` requests (206) to googlevideo |
 | `GET /api/cover/:videoId` | Cover art, cached at the edge for 6 hours |
-| `GET /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=` | Lyrics from the six providers |
+| `GET /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=&provider=` | Lyrics from the six providers (`provider` optionally prefers one: `lrc.red`, `lrclib`, `lyricsplus`, `betterlyrics`, `unison`, `simpmusic`) |
 
 Local Worker development (no Cloudflare account needed):
 

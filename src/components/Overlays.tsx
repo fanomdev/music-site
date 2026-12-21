@@ -17,7 +17,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { LyricsFont } from "../types";
+import { LYRICS_PROVIDERS, type LyricsFont } from "../types";
 import { store, useStore } from "../state/store";
 import { cx, formatTime, pluralize } from "../lib/format";
 import { Cover } from "./Cover";
@@ -391,6 +391,7 @@ function SettingsPanel() {
   const [offline, setOffline] = useState(false);
   const localCount = useStore((state) => state.localTracks.length);
   const lyricsFont = useStore((state) => state.lyricsFont);
+  const lyricsProvider = useStore((state) => state.lyricsProvider);
 
   useEffect(() => {
     if (!open) return;
@@ -455,12 +456,44 @@ function SettingsPanel() {
       </section>
 
       <section className="about-section">
+        <h3>Lyrics provider</h3>
+        <p>
+          Pick which source Side B asks first. <b>Auto</b> ranks all six; a chosen provider is used whenever it has a matching song, and Side B falls back to the
+          best match otherwise. Local .lrc / embedded lyrics still win.
+        </p>
+        <div className="font-options" role="radiogroup" aria-label="Lyrics provider">
+          {LYRICS_PROVIDERS.map((provider) => {
+            const active = lyricsProvider === provider.value;
+            return (
+              <button
+                key={provider.value}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={cx("font-option", active && "is-active")}
+                onClick={() => store.setLyricsProvider(provider.value)}
+              >
+                <span className="font-option-text">
+                  <b>{provider.label}</b>
+                  <em>{provider.hint}</em>
+                </span>
+                <span className="font-option-check" aria-hidden="true">
+                  {active && <Check size={14} />}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <section className="about-section">
         <h3>Playing music</h3>
         <p>
           <b>Local files</b> play straight from this browser's storage. <b>YouTube Music</b> tracks are searched and resolved server-side through the InnerTube
           API using its visionOS / iOS clients (no account needed) and streamed through this local server. Some tracks are region-locked or unavailable — Side B tells
-          you and moves on. Online catalogs such as Monochrome and Apple Music previews are not scraped; Side B relies on its own resolver. Thanks to the
-          Monochrome and SimpMusic projects for documenting the InnerTube and lyrics endpoints.
+          you and moves on. Any track can be saved to your device with <b>Download</b> from its ⋯ menu or the Now playing header. Online catalogs such as
+          Monochrome and Apple Music previews are not scraped; Side B relies on its own resolver. Thanks to the Monochrome and SimpMusic projects for
+          documenting the InnerTube and lyrics endpoints.
         </p>
       </section>
 
@@ -469,6 +502,7 @@ function SettingsPanel() {
         <p>
           One normalized lyric model, ranked by timing detail (word &gt; line &gt; plain), metadata match and source priority. Local .lrc / embedded lyrics always
           win. Remote sources, in order: <b>lrc.red</b> (TTML via ISRC), <b>LRCLIB</b>, <b>LyricsPlus</b>, <b>Better Lyrics</b>, <b>Unison</b> and <b>SimpMusic</b>.
+          Choose a preferred source under <b>Lyrics provider</b> above.
         </p>
       </section>
 

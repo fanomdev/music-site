@@ -11,7 +11,7 @@
  *   GET  /api/track/:videoId
  *   GET  /api/stream/:videoId?itag=      (Range requests passed through to googlevideo)
  *   GET  /api/cover/:videoId             (cached at the edge for 6 hours)
- *   GET  /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=
+ *   GET  /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=&provider=
  */
 
 import { PlaybackError, getTrack, openStream, searchSongs, setSessionCookie } from "../shared/innertube.mjs";
@@ -227,6 +227,7 @@ async function handleLyrics(url) {
     duration: Number(url.searchParams.get("duration")) || 0,
     isrc: String(url.searchParams.get("isrc") || "").trim(),
     videoId: VIDEO_ID_RE.test(videoId) ? videoId : "",
+    provider: String(url.searchParams.get("provider") || "").trim(),
   };
   if (!meta.title) {
     return json({ error: "MISSING_TITLE", message: "A track title is required to look up lyrics." }, 400);

@@ -1,4 +1,4 @@
-import type { LyricLine, LyricWord, LyricsResult, LyricsSync, Track } from "../types";
+import type { LyricLine, LyricWord, LyricsProvider, LyricsResult, LyricsSync, Track } from "../types";
 
 /* ------------------------------------------------------------------ */
 /* Local LRC / enhanced-LRC parsing                                    */
@@ -227,7 +227,7 @@ function normaliseRemote(body: ServerLyricsBody): LyricsResult {
   };
 }
 
-export async function fetchLyrics(track: Track, signal?: AbortSignal): Promise<LyricsResult> {
+export async function fetchLyrics(track: Track, provider: LyricsProvider = "auto", signal?: AbortSignal): Promise<LyricsResult> {
   // 1) Local sources win: embedded / sidecar text, then same-origin .lrc files.
   if (track.lrcText) return parseLrc(track.lrcText, "Sidecar .lrc / embedded");
   if (track.lrcUrl) {
@@ -246,6 +246,7 @@ export async function fetchLyrics(track: Track, signal?: AbortSignal): Promise<L
   });
   if (track.videoId) params.set("videoId", track.videoId);
   if (track.isrc) params.set("isrc", track.isrc);
+  if (provider && provider !== "auto") params.set("provider", provider);
 
   const response = await fetch(`/api/lyrics?${params.toString()}`, { signal });
   if (!response.ok) {

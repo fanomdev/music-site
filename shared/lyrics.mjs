@@ -42,6 +42,14 @@ const PROVIDER_LABEL = {
   local: "Local file",
 };
 
+const PROVIDER_IDS = new Set(Object.keys(PROVIDER_LABEL).filter((id) => id !== "local"));
+
+/** Normalise a requested provider id; anything unknown (including "auto") means "rank all sources". */
+function normaliseProvider(value) {
+  const id = String(value || "").trim().toLowerCase();
+  return id !== "auto" && PROVIDER_IDS.has(id) ? id : "";
+}
+
 const SYNC_BASE = { word: 500, line: 300, plain: 50 };
 
 /* ------------------------------------------------------------------ */
@@ -492,6 +500,7 @@ function queryMeta(meta) {
     duration: Number(meta.duration) || 0,
     isrc: cleanText(meta.isrc).toUpperCase(),
     videoId: cleanText(meta.videoId),
+    provider: normaliseProvider(meta.provider),
   };
 }
 
@@ -897,7 +906,7 @@ function timingDurationFor(best, pool) {
 }
 
 function cacheKey(q) {
-  return [q.title, q.artist, q.album, q.duration, q.videoId, q.isrc].map((v) => String(v || "").toLowerCase()).join("|");
+  return [q.title, q.artist, q.album, q.duration, q.videoId, q.isrc, q.provider].map((v) => String(v || "").toLowerCase()).join("|");
 }
 
 /**
@@ -974,12 +983,24 @@ export async function resolveLyrics(inputMeta = {}) {
     }
   }
 
-  let best = null;
-  for (const candidate of pool) {
-    if (!best || candidate.score > best.score || (candidate.score === best.score && (PRIORITY[candidate.provider] || 99) < (PRIORITY[best.provider] || 99))) {
-      best = candidate;
+  const pickBest = (candidates) => {
+    let chosen = null;
+    for (const candidate of candidates) {
+      if (
+        !chosen ||
+        candidate.score > chosen.score ||
+        (candidate.score === chosen.score && (PRIORITY[candidate.provider] || 99) < (PRIORITY[chosen.provider] || 99))
+      ) {
+        chosen = candidate;
+      }
     }
-  }
+    return chosen;
+  };
+
+  // A provider chosen by the listener wins whenever it has a credible match for the song;
+  // otherwise (no result, skipped source, or a poor match) fall back to the normal ranking.
+  const preferred = q.provider ? pool.filter((candidate) => candidate.provider === q.provider && candidate.match >= 28) : [];
+  let best = pickBest(preferred) || pickBest(pool);
 
   // Reject an obviously wrong match if every source only found different songs.
   if (best && best.match < 28) best = null;

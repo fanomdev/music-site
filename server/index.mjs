@@ -212,6 +212,7 @@ app.get("/api/lyrics", async (req, res) => {
     duration: Number(req.query.duration) || 0,
     isrc: String(req.query.isrc || "").trim(),
     videoId: /^[A-Za-z0-9_-]{11}$/.test(String(req.query.videoId || "")) ? String(req.query.videoId) : "",
+    provider: String(req.query.provider || "").trim(),
   };
   if (!meta.title) {
     res.status(400).json({ error: "MISSING_TITLE", message: "A track title is required to look up lyrics." });

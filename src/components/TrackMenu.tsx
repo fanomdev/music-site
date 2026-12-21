@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { Heart, HeartOff, ListEnd, ListPlus, ListStart, MoreHorizontal, Trash2, UserRound } from "lucide-react";
+import { Download, Heart, HeartOff, ListEnd, ListPlus, ListStart, MoreHorizontal, Trash2, UserRound } from "lucide-react";
 import type { Track } from "../types";
 import { store } from "../state/store";
+import { downloadTrack } from "../lib/download";
 import { ActionMenu, type MenuAction } from "./ActionMenu";
 
 interface TrackMenuProps {
@@ -21,6 +22,7 @@ export function TrackMenu({ track, extra = [], allowLocalRemove, trigger, classN
     { label: "Play next", icon: <ListStart size={16} />, onSelect: () => store.playNext(track) },
     { label: "Add to queue", icon: <ListEnd size={16} />, onSelect: () => store.addToQueue(track) },
     { label: "Add to playlist…", icon: <ListPlus size={16} />, onSelect: () => store.openPlaylistPicker(track.id) },
+    { label: "Download", icon: <Download size={16} />, onSelect: () => void downloadTrack(track) },
     {
       label: liked ? "Remove from Liked songs" : "Add to Liked songs",
       icon: liked ? <HeartOff size={16} /> : <Heart size={16} />,

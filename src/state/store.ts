@@ -3,6 +3,7 @@ import type {
   HistoryEntry,
   LyricLine,
   LyricsFont,
+  LyricsProvider,
   LyricsResult,
   PersistedState,
   PlayerStyle,
@@ -111,6 +112,7 @@ export interface AppState {
   // preferences & ui
   style: PlayerStyle;
   lyricsFont: LyricsFont;
+  lyricsProvider: LyricsProvider;
   toasts: Toast[];
   overlays: Record<OverlayName, boolean>;
   playlistPicker: { trackId: string | null };
@@ -158,6 +160,7 @@ export class PlayerStore {
       accent: DEFAULT_ACCENT,
       style: "glass",
       lyricsFont: "sans",
+      lyricsProvider: "auto",
       toasts: [],
       overlays: { queue: false, import: false, settings: false, newPlaylist: false },
       playlistPicker: { trackId: null },
@@ -244,6 +247,7 @@ export class PlayerStore {
       shuffle: Boolean(persisted?.shuffle),
       style: persisted?.style || "glass",
       lyricsFont: persisted?.lyricsFont || "sans",
+      lyricsProvider: persisted?.lyricsProvider || "auto",
     });
 
     if (this.state.shuffle && queue.length > 1) this.rebuildOrder(Math.max(0, queueIndex));
@@ -454,6 +458,7 @@ export class PlayerStore {
       shuffle: state.shuffle,
       style: state.style,
       lyricsFont: state.lyricsFont,
+      lyricsProvider: state.lyricsProvider,
       lastTrackId: state.current?.id || null,
       queueIds: state.queue.map((track) => track.id),
       queueIndex: state.queueIndex,
@@ -811,6 +816,15 @@ export class PlayerStore {
     this.persist();
   };
 
+  setLyricsProvider = (lyricsProvider: LyricsProvider): void => {
+    if (lyricsProvider === this.state.lyricsProvider) return;
+    // Results are cached per provider, but drop them anyway so a provider switch always refetches.
+    this.lyricsCache.clear();
+    this.lyricsInflight.clear();
+    this.setState({ lyricsProvider });
+    this.persist();
+  };
+
   /* ------------------------------ queue editing ------------------------------ */
 
   playNext = (track: Track): void => {
@@ -1039,7 +1053,9 @@ export class PlayerStore {
     }
 
     this.registry.delete(id);
-    this.lyricsCache.delete(id);
+    for (const key of [...this.lyricsCache.keys()]) {
+      if (key.startsWith(`${id}::`)) this.lyricsCache.delete(key);
+    }
     this.setState((state) => ({
       localTracks: state.localTracks.filter((item) => item.id !== id),
       likes: state.likes.filter((item) => item !== id),
@@ -1072,27 +1088,32 @@ export class PlayerStore {
   /* ------------------------------ lyrics ------------------------------ */
 
   /** Cached lyrics for a track; `fetcher` performs the lookup (injected to keep this module UI-agnostic). */
+  private lyricsKey(trackId: string): string {
+    return `${trackId}::${this.state.lyricsProvider}`;
+  }
+
   getLyrics(track: Track, fetcher: (track: Track, signal?: AbortSignal) => Promise<LyricsResult>): Promise<LyricsResult> {
-    const cached = this.lyricsCache.get(track.id);
+    const key = this.lyricsKey(track.id);
+    const cached = this.lyricsCache.get(key);
     if (cached) return Promise.resolve(cached);
-    const inflight = this.lyricsInflight.get(track.id);
+    const inflight = this.lyricsInflight.get(key);
     if (inflight) return inflight;
     const job = fetcher(track)
       .then((result) => {
-        this.lyricsCache.set(track.id, result);
-        this.lyricsInflight.delete(track.id);
+        this.lyricsCache.set(key, result);
+        this.lyricsInflight.delete(key);
         return result;
       })
       .catch((error: unknown) => {
-        this.lyricsInflight.delete(track.id);
+        this.lyricsInflight.delete(key);
         throw error;
       });
-    this.lyricsInflight.set(track.id, job);
+    this.lyricsInflight.set(key, job);
     return job;
   }
 
   peekLyrics(trackId: string | null | undefined): LyricsResult | undefined {
-    return trackId ? this.lyricsCache.get(trackId) : undefined;
+    return trackId ? this.lyricsCache.get(this.lyricsKey(trackId)) : undefined;
   }
 
   activeLyricLine(trackId: string | null | undefined): LyricLine | undefined {

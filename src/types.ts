@@ -73,6 +73,26 @@ export interface Playlist {
 export type PlayerStyle = "glass" | "poster" | "minimal" | "editor";
 /** Font family used for lyrics: default UI sans, editorial serif, or mono. */
 export type LyricsFont = "sans" | "display" | "mono";
+/** Remote lyric source the listener prefers; "auto" ranks all six sources. */
+export type LyricsProvider = "auto" | "lrc.red" | "lrclib" | "lyricsplus" | "betterlyrics" | "unison" | "simpmusic";
+
+export const LYRICS_PROVIDERS: Array<{ value: LyricsProvider; label: string; hint: string }> = [
+  { value: "auto", label: "Auto", hint: "Best match across all six sources" },
+  { value: "lrc.red", label: "lrc.red", hint: "TTML word timing, matched by ISRC" },
+  { value: "lrclib", label: "LRCLIB", hint: "Large community library, line or word timed" },
+  { value: "lyricsplus", label: "LyricsPlus", hint: "Apple-style TTML word timing" },
+  { value: "betterlyrics", label: "Better Lyrics", hint: "TTML word timing from Better Lyrics" },
+  { value: "unison", label: "Unison", hint: "Community-edited lyrics, synced or plain" },
+  { value: "simpmusic", label: "SimpMusic", hint: "Word-timed lyrics from SimpMusic" },
+];
+
+export const LYRICS_PROVIDER_LABEL = Object.fromEntries(
+  LYRICS_PROVIDERS.map((item) => [item.value, item.label]),
+) as Record<LyricsProvider, string>;
+
+export function isLyricsProvider(value: unknown): value is LyricsProvider {
+  return typeof value === "string" && LYRICS_PROVIDERS.some((item) => item.value === value);
+}
 export type RepeatMode = "off" | "all" | "one";
 
 export interface HistoryEntry {
@@ -113,6 +133,7 @@ export interface PersistedState {
   shuffle: boolean;
   style: PlayerStyle;
   lyricsFont: LyricsFont;
+  lyricsProvider: LyricsProvider;
   lastTrackId: string | null;
   queueIds: string[];
   queueIndex: number;

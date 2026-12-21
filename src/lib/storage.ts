@@ -1,4 +1,4 @@
-import type { PersistedState } from "../types";
+import { isLyricsProvider, type PersistedState } from "../types";
 
 const KEY = "sideb.state.v1";
 
@@ -45,6 +45,7 @@ export function loadPersisted(): PersistedState | null {
         parsed.lyricsFont === "display" || parsed.lyricsFont === "mono" || parsed.lyricsFont === "sans"
           ? parsed.lyricsFont
           : "sans",
+      lyricsProvider: isLyricsProvider(parsed.lyricsProvider) ? parsed.lyricsProvider : "auto",
       lastTrackId: isKeptTrackId(parsed.lastTrackId) ? parsed.lastTrackId : null,
       queueIds: Array.isArray(parsed.queueIds) ? parsed.queueIds.filter(isKeptTrackId) : [],
       queueIndex: Number.isInteger(parsed.queueIndex) ? Number(parsed.queueIndex) : 0,

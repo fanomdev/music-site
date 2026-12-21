@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import { MicVocal, RefreshCw } from "lucide-react";
+import { LYRICS_PROVIDER_LABEL } from "../types";
 import type { LyricLine, Track } from "../types";
 import { activeLineIndex } from "../lib/lyrics";
 import { cx } from "../lib/format";
@@ -30,6 +31,7 @@ function syncLabel(result: { sync: string; providerLabel: string; local?: boolea
 
 export function LyricsPane({ track, align = "left", variant = "side", className, onSeek }: LyricsPaneProps) {
   const { status, result, error } = useLyrics(track);
+  const lyricsProvider = useStore((state) => state.lyricsProvider);
   const currentTime = useStore((state) => state.currentTime);
   const duration = useStore((state) => state.duration);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -119,7 +121,13 @@ export function LyricsPane({ track, align = "left", variant = "side", className,
         <div className="lyrics-empty">
           <MicVocal size={26} strokeWidth={1.5} />
           <p>{result?.instrumental ? "This track is instrumental." : "No lyrics found for this track."}</p>
-          <span>{track.source === "local" ? "Add a matching .lrc file next to the audio and re-import." : "Try another track — lyrics come from six open sources."}</span>
+          <span>
+            {track.source === "local"
+              ? "Add a matching .lrc file next to the audio and re-import."
+              : lyricsProvider === "auto"
+                ? "Try another track — lyrics come from six open sources."
+                : `No lyrics found on ${LYRICS_PROVIDER_LABEL[lyricsProvider]} — try Auto or another provider in Settings.`}
+          </span>
         </div>
       </div>
     );

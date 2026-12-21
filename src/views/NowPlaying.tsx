@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { SegmentedControl, Slider, Switch } from "glisse";
 import {
   ChevronDown,
+  Download,
   GalleryHorizontalEnd,
   Heart,
   LayoutPanelLeft,
@@ -22,6 +23,7 @@ import {
 import type { PlayerStyle, Track } from "../types";
 import { STARTER_IDS } from "../data/catalog";
 import { coverOf } from "../lib/color";
+import { downloadTrack } from "../lib/download";
 import { cx, formatTime } from "../lib/format";
 import { store, useStore } from "../state/store";
 import { useIsMobile } from "../hooks/useMediaQuery";
@@ -151,6 +153,20 @@ function SeekBar({ track, compact = false }: { track: Track; compact?: boolean }
 }
 
 /* ------------------------------ style picker ------------------------------ */
+
+function DownloadButton({ track }: { track: Track }) {
+  return (
+    <button
+      type="button"
+      className="icon-btn"
+      onClick={() => void downloadTrack(track)}
+      aria-label={`Download ${track.title}`}
+      title="Download track"
+    >
+      <Download size={17} />
+    </button>
+  );
+}
 
 function StylePicker() {
   const style = useStore((state) => state.style);
@@ -427,6 +443,7 @@ export function NowPlaying({ initialTab = "player" }: { initialTab?: NowTab }) {
           <div className="now-head-center">{tabs}</div>
           <div className="now-head-right">
             <StylePicker />
+            <DownloadButton track={track} />
             <button type="button" className="icon-btn" onClick={() => store.setOverlay("settings", true)} aria-label="Settings — lyrics font and about" title="Settings">
               <Settings2 size={17} />
             </button>
@@ -452,6 +469,7 @@ export function NowPlaying({ initialTab = "player" }: { initialTab?: NowTab }) {
           <div className="now-head-center">{tabs}</div>
           <div className="now-head-right">
             <StylePicker />
+            <DownloadButton track={track} />
             <button type="button" className="icon-btn" onClick={() => store.setOverlay("settings", true)} aria-label="Settings — lyrics font and about" title="Settings">
               <Settings2 size={17} />
             </button>
@@ -540,6 +558,7 @@ export function NowPlaying({ initialTab = "player" }: { initialTab?: NowTab }) {
           <div className="now-head-center">{tabs}</div>
           <div className="now-head-right">
             <StylePicker />
+            <DownloadButton track={track} />
             <button type="button" className="icon-btn" onClick={() => store.setOverlay("settings", true)} aria-label="Settings — lyrics font and about" title="Settings">
               <Settings2 size={17} />
             </button>
@@ -624,6 +643,7 @@ export function NowPlaying({ initialTab = "player" }: { initialTab?: NowTab }) {
           <div className="now-head-center">{tabs}</div>
           <div className="now-head-right">
             <StylePicker />
+            <DownloadButton track={track} />
             <button type="button" className="icon-btn" onClick={() => store.setOverlay("settings", true)} aria-label="Settings — lyrics font and about" title="Settings">
               <Settings2 size={17} />
             </button>
@@ -690,6 +710,7 @@ export function NowPlaying({ initialTab = "player" }: { initialTab?: NowTab }) {
           <span className="editor-shell-title">Player editor</span>
           <div className="now-head-center">{tabs}</div>
           <div className="editor-head-actions">
+            <DownloadButton track={track} />
             <button type="button" className="icon-btn" onClick={() => store.setOverlay("settings", true)} aria-label="Settings — lyrics font and about" title="Settings">
               <Settings2 size={17} />
             </button>
