@@ -91,7 +91,7 @@ npm start            # http://localhost:4173 (set PORT to change)
 | `src/` | React + TypeScript frontend (views, state store, liquid-glass styles) |
 | `server/` | Local Express API + dev middleware (`/api/*`, static `dist/` in production) |
 | `shared/` | InnerTube (YouTube Music) and lyrics resolvers — Web APIs only, shared by Node and Workers |
-| `worker/` | Cloudflare Worker exposing the same `/api/*` routes for production |
+| `worker/` | Cloudflare Worker exposing the same `/api/*` routes for production, plus `egress.mjs` (Durable Object streaming fallback) |
 | `public/` | PWA manifest, service worker, icons and logos |
 | `dist/` | Production build output (generated, not committed) |
 | `docs/`, `app.json`, `workflow.api.json` | Freefield app metadata and artwork |
@@ -107,9 +107,9 @@ npx wrangler login               # or set CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCO
 npm run worker:deploy            # deploys worker/index.mjs as "sideb-api"
 ```
 
-`wrangler.toml` sets `name = "sideb-api"` and `workers_dev = true`, so it is published at
-`https://sideb-api.<your-workers-subdomain>.workers.dev`. The Worker needs no secrets or
-bindings. Routes:
+`wrangler.toml` sets `name = "sideb-api"`, `workers_dev = true` and one Durable Object binding
+(`EGRESS` → class `Egress`, SQLite-backed, migration tag `v1-egress`). It is published at
+`https://sideb-api.<your-workers-subdomain>.workers.dev`. No secrets are required. Routes:
 
 | Route | Purpose |
 | --- | --- |
@@ -158,8 +158,17 @@ framework **Vite**, build command `npm run build`, output directory `dist`.
 Audio URLs are resolved on demand through YouTube's InnerTube player endpoint (VISIONOS
 client, falling back to IOS) and proxied with byte ranges preserved, so seeking works. When
 googlevideo rejects a link (403/410 — expired URL or a visitor session limited to the first
-~1 MiB), the API fetches a fresh visitor token and re-resolves, retrying up to twice. Nothing
-is stored server-side; the API is a stateless proxy. Not affiliated with or endorsed by YouTube.
+~1 MiB), the API fetches a fresh visitor token and re-resolves, retrying up to twice. A
+`LOGIN_REQUIRED` refusal fails fast instead of retrying. Nothing is stored server-side; the
+API is a stateless proxy. Not affiliated with or endorsed by YouTube.
+
+On the Worker, `/api/stream/:videoId` and `/api/track/:videoId` first try the Worker's own
+egress. If YouTube refuses it, the Worker hands the request to a Durable Object pinned to a
+region whose egress currently resolves cleanly (`weur`, `afr`, `me` — see `worker/egress.mjs`).
+The object resolves the track and proxies the audio bytes back, because googlevideo URLs are
+bound to the address that resolved them. A refused Worker egress is skipped for a few minutes
+and the last working region is preferred; if every region is refused the API answers
+`503 STREAM_BUSY`.
 
 ### Notes
 
@@ -167,12 +176,11 @@ is stored server-side; the API is a stateless proxy. Not affiliated with or endo
   `shared/`; change it once and both pick it up.
 - In `server/index.mjs` only, DNS prefers IPv6 on dual-stack machines so InnerTube calls and
   audio fetches leave from the same address (googlevideo URLs are IP-bound). Workers handles
-  egress itself.
-- **YouTube bot check on datacenter IPs** — Cloudflare Workers egress from datacenter
-  addresses, and YouTube intermittently answers player calls with
-  `LOGIN_REQUIRED: Sign in to confirm you’re not a bot` (roughly 1 in 3 requests, in bursts).
-  The Worker retries three times with a fresh visitor token; tracks that do resolve stay
-  cached per isolate for about 30 minutes.
+  egress itself through the Worker address or the pinned Durable Object.
+- **YouTube bot check on datacenter IPs** — YouTube periodically answers player calls from
+  datacenter address ranges with `LOGIN_REQUIRED: Sign in to confirm you’re not a bot`, and the
+  refusal can last hours and vary by address. The pinned-region Durable Object is the fallback
+  for the Worker; tracks that resolve stay cached per isolate for about 30 minutes.
 - **Optional signed-in cookie** — if playback from the Worker is blocked for you, set a
   YouTube cookie as a Worker secret (never committed):
 

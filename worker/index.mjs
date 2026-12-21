@@ -9,7 +9,9 @@
  *   GET  /api/health
  *   GET  /api/search?q=&limit=
  *   GET  /api/track/:videoId
- *   GET  /api/stream/:videoId?itag=      (Range requests passed through to googlevideo)
+ *   GET  /api/stream/:videoId?itag=      (Range requests passed through to googlevideo; falls back
+ *                                         to the pinned-region Egress Durable Object when YouTube
+ *                                         refuses the Worker's own egress)
  *   GET  /api/cover/:videoId             (cached at the edge for 6 hours)
  *   GET  /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=&provider=
  */
@@ -17,7 +19,32 @@
 import { PlaybackError, getTrack, openStream, searchSongs, setSessionCookie } from "../shared/innertube.mjs";
 import { resolveLyrics } from "../shared/lyrics.mjs";
 
+export { Egress } from "./egress.mjs";
+
 const VERSION = "2.0.0";
+
+// YouTube periodically refuses the Worker's own egress with a bot check (LOGIN_REQUIRED). A Durable
+// Object pinned to one of these regions makes its outbound requests from clean addresses: it
+// resolves the track and proxies the audio back (see worker/egress.mjs). The Worker tries its own
+// egress first and falls back to these regions when it is refused.
+const EGRESS_HINTS = ["weur", "afr", "me"];
+const DIRECT_COOLDOWN_MS = 5 * 60 * 1000;
+let preferredHint = EGRESS_HINTS[0];
+let directBlockedUntil = 0;
+
+function orderedHints() {
+  return [preferredHint, ...EGRESS_HINTS.filter((hint) => hint !== preferredHint)];
+}
+
+function egressStub(env, hint) {
+  return env.EGRESS.get(env.EGRESS.idFromName(`egress:${hint}`), { locationHint: hint });
+}
+
+function corsHeaders(base) {
+  const headers = new Headers(base);
+  for (const [key, value] of Object.entries(CORS_HEADERS)) headers.set(key, value);
+  return headers;
+}
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -128,9 +155,27 @@ async function handleSearch(url) {
   }
 }
 
-async function handleTrack(videoId) {
+async function handleTrack(videoId, env) {
   try {
     const track = await getTrack(videoId);
+    if (track && track.playable && track.title) return json({ track });
+    // The Worker's egress may be refused by YouTube's bot check; metadata from a pinned region
+    // still resolves, so direct links keep working.
+    if (env?.EGRESS) {
+      for (const hint of orderedHints()) {
+        try {
+          const res = await egressStub(env, hint).fetch(`https://egress.internal/track?id=${encodeURIComponent(videoId)}`);
+          if (!res.ok) continue;
+          const data = await res.json();
+          if (data?.track?.playable) {
+            preferredHint = hint;
+            return json({ track: data.track });
+          }
+        } catch {
+          // Try the next region.
+        }
+      }
+    }
     if (!track) return json({ error: "NOT_FOUND", message: "Track not found." }, 404);
     return json({ track });
   } catch (error) {
@@ -153,21 +198,66 @@ function normalizeUpstreamRange(range) {
   return `bytes=${match[1]}-${match[2]}`;
 }
 
-async function handleStream(videoId, url, request) {
+function streamErrorJson(error) {
+  const throttled = error instanceof PlaybackError && error.code === "LOGIN_REQUIRED";
+  const status = error instanceof PlaybackError ? (throttled ? 503 : 502) : 502;
+  const message = throttled
+    ? "YouTube is busy for this track right now. Pick another version or try the next song."
+    : error instanceof PlaybackError
+      ? error.message
+      : "The stream could not be resolved right now.";
+  return {
+    status,
+    data: {
+      error: throttled ? "STREAM_BUSY" : error?.code || "STREAM_UNAVAILABLE",
+      message,
+      detail: throttled ? "YouTube temporarily refused the stream." : error?.message || String(error),
+    },
+  };
+}
+
+function streamAudioResponse(resolved, upstream, head) {
+  const headers = {
+    "Content-Type": resolved.mimeType || upstream.headers.get("content-type") || "audio/mp4",
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-store",
+    "X-SideB-Itag": String(resolved.itag),
+    "X-SideB-Bitrate": String(resolved.bitrate || ""),
+    ...CORS_HEADERS,
+  };
+  if (resolved.title) headers["X-SideB-Title"] = encodeURIComponent(resolved.title);
+  const length = upstream.headers.get("content-length");
+  const contentRange = upstream.headers.get("content-range");
+  if (length) headers["Content-Length"] = length;
+  if (contentRange) headers["Content-Range"] = contentRange;
+
+  if (!upstream.body || head) {
+    upstream.body?.cancel().catch(() => {});
+    return new Response(null, { status: upstream.status, headers });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+async function handleStream(videoId, url, request, env) {
   if (!VIDEO_ID_RE.test(videoId)) {
     return json({ error: "INVALID_VIDEO", message: "That video id is not valid." }, 400);
   }
   const range = normalizeUpstreamRange(request.headers.get("range") || undefined);
   const itag = url.searchParams.get("itag") ? Number(url.searchParams.get("itag")) : undefined;
+  const head = request.method === "HEAD";
+  const hasEgress = Boolean(env?.EGRESS);
 
-  try {
-    const { resolved, upstream } = await openStream(videoId, { itag, range });
-
-    if (!upstream.ok && upstream.status !== 206) {
+  // 1. The Worker's own egress, unless it was refused by YouTube's bot check recently.
+  let directError = null;
+  if (!hasEgress || Date.now() >= directBlockedUntil) {
+    try {
+      const { resolved, upstream } = await openStream(videoId, { itag, range });
+      if (upstream.ok || upstream.status === 206) return streamAudioResponse(resolved, upstream, head);
       await upstream.body?.cancel().catch(() => {});
       const code = upstream.status === 403 || upstream.status === 410 ? "STREAM_EXPIRED" : "STREAM_UNAVAILABLE";
-      return json(
-        {
+      directError = {
+        status: 502,
+        data: {
           error: code,
           message:
             code === "STREAM_EXPIRED"
@@ -175,47 +265,51 @@ async function handleStream(videoId, url, request) {
               : "YouTube did not return audio for this track.",
           detail: `Upstream HTTP ${upstream.status}`,
         },
-        502,
-      );
+      };
+    } catch (error) {
+      directError = streamErrorJson(error);
+      if (error instanceof PlaybackError && error.code === "LOGIN_REQUIRED") {
+        directBlockedUntil = Date.now() + DIRECT_COOLDOWN_MS;
+      }
     }
-
-    const headers = {
-      "Content-Type": resolved.mimeType || upstream.headers.get("content-type") || "audio/mp4",
-      "Accept-Ranges": "bytes",
-      "Cache-Control": "no-store",
-      "X-SideB-Itag": String(resolved.itag),
-      "X-SideB-Bitrate": String(resolved.bitrate || ""),
-      ...CORS_HEADERS,
-    };
-    if (resolved.title) headers["X-SideB-Title"] = encodeURIComponent(resolved.title);
-    const length = upstream.headers.get("content-length");
-    const contentRange = upstream.headers.get("content-range");
-    if (length) headers["Content-Length"] = length;
-    if (contentRange) headers["Content-Range"] = contentRange;
-
-    if (!upstream.body || request.method === "HEAD") {
-      await upstream.body?.cancel().catch(() => {});
-      return new Response(null, { status: upstream.status, headers });
-    }
-
-    return new Response(upstream.body, { status: upstream.status, headers });
-  } catch (error) {
-    const throttled = error instanceof PlaybackError && error.code === "LOGIN_REQUIRED";
-    const status = error instanceof PlaybackError ? (throttled ? 503 : 502) : 502;
-    const message = throttled
-      ? "YouTube is busy for this track right now. Pick another version or try the next song."
-      : error instanceof PlaybackError
-        ? error.message
-        : "The stream could not be resolved right now.";
-    return json(
-      {
-        error: throttled ? "STREAM_BUSY" : error?.code || "STREAM_UNAVAILABLE",
-        message,
-        detail: throttled ? "YouTube temporarily refused the stream." : error?.message || String(error),
-      },
-      status,
-    );
   }
+
+  // 2. A Durable Object pinned to a region with clean egress resolves the stream and proxies the
+  //    audio bytes back. Objects are tried in order and the last working region is preferred.
+  let lastError = directError;
+  if (hasEgress) {
+    for (const hint of orderedHints()) {
+      try {
+        const target = new URL("https://egress.internal/stream");
+        target.searchParams.set("id", videoId);
+        if (range) target.searchParams.set("range", range);
+        if (itag) target.searchParams.set("itag", String(itag));
+        const res = await egressStub(env, hint).fetch(target.toString(), { method: head ? "HEAD" : "GET" });
+        if (res.status === 200 || res.status === 206) {
+          preferredHint = hint;
+          return new Response(res.body, { status: res.status, headers: corsHeaders(res.headers) });
+        }
+        const data = await res.json().catch(() => null);
+        if (data) lastError = { status: res.status, data };
+        // A 4xx means the request itself is wrong; another region will not help.
+        if (res.status >= 400 && res.status < 500) break;
+      } catch (error) {
+        lastError = {
+          status: 502,
+          data: {
+            error: "STREAM_UNAVAILABLE",
+            message: "The stream could not be resolved right now.",
+            detail: error?.message || String(error),
+          },
+        };
+      }
+    }
+  }
+
+  return json(
+    lastError?.data || { error: "STREAM_UNAVAILABLE", message: "The stream could not be resolved right now." },
+    lastError?.status || 502,
+  );
 }
 
 async function handleLyrics(url) {
@@ -275,8 +369,8 @@ export default {
       if (route === "health" && !param) return handleHealth();
       if (route === "cover" && param && !segments[3]) return await handleCover(decodeURIComponent(param), ctx);
       if (route === "search" && !param) return await handleSearch(url);
-      if (route === "track" && param && !segments[3]) return await handleTrack(decodeURIComponent(param));
-      if (route === "stream" && param && !segments[3]) return await handleStream(decodeURIComponent(param), url, request);
+      if (route === "track" && param && !segments[3]) return await handleTrack(decodeURIComponent(param), env);
+      if (route === "stream" && param && !segments[3]) return await handleStream(decodeURIComponent(param), url, request, env);
       if (route === "lyrics" && !param) return await handleLyrics(url);
 
       return json({ error: "NOT_FOUND", message: "Unknown API route." }, 404);

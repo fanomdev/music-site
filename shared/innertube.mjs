@@ -499,6 +499,9 @@ export async function openStream(videoId, { itag, range } = {}) {
       if (attempt === attempts - 1) return { resolved, upstream };
     } catch (error) {
       if (!(error instanceof PlaybackError) || error.code === "INVALID_VIDEO") throw error;
+      // A bot challenge from this egress will not clear in a second: fail fast so the caller can
+      // switch to another egress (the Worker's Durable Object fallback) instead of burning retries.
+      if (error.code === "LOGIN_REQUIRED") throw error;
       lastError = error;
       if (attempt === attempts - 1) throw error;
     }
