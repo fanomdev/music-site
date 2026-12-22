@@ -10,10 +10,15 @@
  *
  * The Worker tries its own egress first and calls one of these objects (see EGRESS_HINTS in
  * worker/index.mjs) when YouTube refuses it.
+ *
+ * Routes on the object (called by the Worker, not public):
+ *   /stream?id=&range=&itag=   resolve + proxy audio bytes
+ *   /track?id=                 track metadata
+ *   /search?q=&limit=          HTML search (InnerTube's search POST is refused from datacenter IPs)
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { PlaybackError, getTrack, openStream, setSessionCookie } from "../shared/innertube.mjs";
+import { PlaybackError, getTrack, openStream, searchSongsHtml, setSessionCookie } from "../shared/innertube.mjs";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -44,6 +49,20 @@ export class Egress extends DurableObject {
   async fetch(request) {
     setSessionCookie(this.env?.YT_COOKIE || this.env?.COOKIE || "");
     const url = new URL(request.url);
+
+    if (url.pathname === "/search") {
+      const query = String(url.searchParams.get("q") || "").trim();
+      const limit = Math.min(30, Math.max(1, Number(url.searchParams.get("limit")) || 20));
+      // InnerTube's search endpoint is refused from datacenter egress (403), while the public
+      // YouTube Music search page still renders; parse results from its embedded initial data.
+      try {
+        const results = await searchSongsHtml(query, limit);
+        if (results.length > 0) return json({ results });
+        return json({ error: "SEARCH_UNAVAILABLE", detail: "Search page returned no songs." }, 502);
+      } catch (error) {
+        return json({ error: "SEARCH_UNAVAILABLE", detail: error?.message || String(error) }, 502);
+      }
+    }
 
     if (url.pathname === "/track") {
       const track = await getTrack(String(url.searchParams.get("id") || "").trim()).catch(() => null);

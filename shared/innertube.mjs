@@ -212,7 +212,9 @@ function parseResponsiveItem(item) {
 
 /**
  * Search YouTube Music for songs. Uses the songs-only filter so every row has clean
- * title / artist / album / duration metadata.
+ * title / artist / album / duration metadata. When InnerTube's search endpoint is refused
+ * (datacenter egress gets Google's 403 "Sorry" page), falls back to the public YouTube Music
+ * search page HTML, which carries the same result data in its embedded initial data.
  */
 export async function searchSongs(query, limit = 20) {
   const q = String(query || "").trim().slice(0, 140);
@@ -234,12 +236,19 @@ export async function searchSongs(query, limit = 20) {
     },
   };
 
-  const json = await postJson(
-    `${YT_MUSIC_API}/search?prettyPrint=false`,
-    body,
-    { Origin: "https://music.youtube.com", Referer: "https://music.youtube.com/" },
-    14000,
-  );
+  let json = null;
+  try {
+    json = await postJson(
+      `${YT_MUSIC_API}/search?prettyPrint=false`,
+      body,
+      { Origin: "https://music.youtube.com", Referer: "https://music.youtube.com/" },
+      14000,
+    );
+  } catch {
+    // InnerTube refused the search POST (e.g. a 403 "Sorry" page from a datacenter address);
+    // the public search page HTML carries the same results.
+    return searchSongsHtml(q, limit);
+  }
 
   const seen = new Set();
   const results = [];
@@ -252,6 +261,131 @@ export async function searchSongs(query, limit = 20) {
   }
 
   cacheSet("search", key, results, 5 * 60 * 1000);
+  return results;
+}
+
+const SEARCH_HTML_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/** Decode the JS string literal escapes YouTube uses inside its inline scripts (\xNN, \uNNNN, \'). */
+function decodeJsString(raw) {
+  return raw.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)/g, (_, esc) => {
+    if (esc[0] === "x" || esc[0] === "u") return String.fromCharCode(parseInt(esc.slice(1), 16));
+    if (esc === "n") return "\n";
+    if (esc === "t") return "\t";
+    if (esc === "r") return "\r";
+    return esc;
+  });
+}
+
+/** Pull the search page's embedded initial data object out of the HTML. */
+function extractSearchInitialData(html) {
+  const marker =
+    /initialData\.push\(\{path: '([^']+)', params: JSON\.parse\('((?:\\.|[^'\\])*)'\), data: '((?:\\.|[^'\\])*)'\}\)/g;
+  let match;
+  while ((match = marker.exec(html))) {
+    if (!match[1].includes("search")) continue;
+    try {
+      return JSON.parse(decodeJsString(match[3]));
+    } catch {
+      // Keep looking for another block.
+    }
+  }
+  const legacy = /var ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/.exec(html);
+  if (legacy) {
+    try {
+      return JSON.parse(legacy[1]);
+    } catch {
+      // Not parseable.
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse one row of the public search page. Unlike the songs-filtered InnerTube search, the page
+ * mixes songs, videos, artists, albums and playlists; only "Song" and "Video" rows are playable
+ * tracks. Song rows are "Song • Artist"; video rows are "Video • Channel • views • duration".
+ */
+function parseHtmlSearchItem(item) {
+  const columns = item.flexColumns || [];
+  const titleRuns = columns[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+  const title = titleRuns.map((run) => run.text || "").join("").trim();
+  const metaRuns = columns[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+
+  const groups = [[]];
+  for (const run of metaRuns) {
+    if ((run.text || "").trim() === "•") groups.push([]);
+    else groups[groups.length - 1].push(run.text || "");
+  }
+  const textGroups = groups.map((group) => group.join("").trim()).filter(Boolean);
+  const kind = textGroups[0] || "";
+  if (kind !== "Song" && kind !== "Video") return null;
+
+  const videoId =
+    item.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+      ?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+    titleRuns[0]?.navigationEndpoint?.watchEndpoint?.videoId ||
+    "";
+  if (!videoId || !title) return null;
+
+  const last = textGroups[textGroups.length - 1] || "";
+  const durationText = /^\d{1,2}(?::\d{2}){1,2}$/.test(last) ? last : "";
+  const artist = textGroups[1] || "Unknown artist";
+
+  return {
+    kind,
+    track: {
+      id: `yt:${videoId}`,
+      videoId,
+      title,
+      artist,
+      album: "",
+      duration: parseDurationText(durationText),
+      durationText,
+      cover: compactThumbnail(videoId),
+      source: "youtube",
+      audioUrl: `/api/stream/${videoId}`,
+    },
+  };
+}
+
+/**
+ * Search the public YouTube Music search page (HTML). Used when InnerTube's search endpoint is
+ * blocked from the current egress; takes the same cache slot as searchSongs.
+ */
+export async function searchSongsHtml(query, limit = 20) {
+  const q = String(query || "").trim().slice(0, 140);
+  if (!q) return [];
+  const key = `${q.toLowerCase()}|${limit}`;
+  const cached = cacheGet("search", key);
+  if (cached) return cached;
+
+  const response = await fetch(`https://music.youtube.com/search?q=${encodeURIComponent(q)}`, {
+    headers: {
+      "User-Agent": SEARCH_HTML_UA,
+      "Accept-Language": "en-US,en;q=0.9",
+      Accept: "text/html,application/xhtml+xml",
+    },
+    signal: AbortSignal.timeout(16000),
+  });
+  if (!response.ok) throw new Error(`YouTube Music search page HTTP ${response.status}`);
+  const html = await response.text();
+  const data = extractSearchInitialData(html);
+  if (!data) throw new Error("YouTube Music search page carried no results");
+
+  // Keep the page order (top result first) but list songs before videos.
+  const songs = [];
+  const videos = [];
+  const seen = new Set();
+  for (const item of collectResponsiveItems(data)) {
+    const parsed = parseHtmlSearchItem(item);
+    if (!parsed || seen.has(parsed.track.videoId)) continue;
+    seen.add(parsed.track.videoId);
+    (parsed.kind === "Song" ? songs : videos).push(parsed.track);
+  }
+  const results = [...songs, ...videos].slice(0, limit);
+  if (results.length > 0) cacheSet("search", key, results, 5 * 60 * 1000);
   return results;
 }
 

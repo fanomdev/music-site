@@ -7,7 +7,7 @@
  *
  * Routes:
  *   GET  /api/health
- *   GET  /api/search?q=&limit=
+ *   GET  /api/search?q=&limit=           (public search page HTML; pinned-region fallback)
  *   GET  /api/track/:videoId
  *   GET  /api/stream/:videoId?itag=      (Range requests passed through to googlevideo; falls back
  *                                         to the pinned-region Egress Durable Object when YouTube
@@ -16,7 +16,7 @@
  *   GET  /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=&provider=
  */
 
-import { PlaybackError, getTrack, openStream, searchSongs, setSessionCookie } from "../shared/innertube.mjs";
+import { PlaybackError, getTrack, openStream, searchSongsHtml, setSessionCookie } from "../shared/innertube.mjs";
 import { resolveLyrics } from "../shared/lyrics.mjs";
 
 export { Egress } from "./egress.mjs";
@@ -136,23 +136,52 @@ async function handleCover(videoId, ctx) {
   }
 }
 
-async function handleSearch(url) {
+async function handleSearch(url, env) {
   const query = String(url.searchParams.get("q") || "").trim();
   const limit = Math.min(30, Math.max(1, Number(url.searchParams.get("limit")) || 20));
   if (!query) return json({ query, results: [] });
+  const ok = (results) => json({ query, results }, 200, { "Cache-Control": "public, max-age=60" });
+
+  // 1. The public YouTube Music search page (HTML), fetched from the Worker's own egress.
+  //    InnerTube's search POST is refused from datacenter egress (403 "Sorry" page), while the
+  //    search page itself still renders and carries the results in its embedded initial data.
+  let detail = "";
   try {
-    const results = await searchSongs(query, limit);
-    return json({ query, results }, 200, { "Cache-Control": "public, max-age=60" });
+    const results = await searchSongsHtml(query, limit);
+    if (results.length > 0) return ok(results);
+    detail = "Search page returned no songs.";
   } catch (error) {
-    return json(
-      {
-        error: "SEARCH_UNAVAILABLE",
-        message: "YouTube Music search is not reachable right now. Your local library still works.",
-        detail: error?.message || String(error),
-      },
-      502,
-    );
+    detail = error?.message || String(error);
   }
+
+  // 2. A Durable Object pinned to a region with clean egress (same fallback as streams).
+  if (env?.EGRESS) {
+    for (const hint of orderedHints()) {
+      try {
+        const target = new URL("https://egress.internal/search");
+        target.searchParams.set("q", query);
+        target.searchParams.set("limit", String(limit));
+        const res = await egressStub(env, hint).fetch(target.toString());
+        if (!res.ok) continue;
+        const data = await res.json().catch(() => null);
+        if (data && Array.isArray(data.results) && data.results.length > 0) {
+          preferredHint = hint;
+          return ok(data.results);
+        }
+      } catch {
+        // Try the next region.
+      }
+    }
+  }
+
+  return json(
+    {
+      error: "SEARCH_UNAVAILABLE",
+      message: "YouTube Music search is not reachable right now. Your local library still works.",
+      detail: detail || "YouTube refused search from every egress region.",
+    },
+    502,
+  );
 }
 
 async function handleTrack(videoId, env) {
@@ -368,7 +397,7 @@ export default {
 
       if (route === "health" && !param) return handleHealth();
       if (route === "cover" && param && !segments[3]) return await handleCover(decodeURIComponent(param), ctx);
-      if (route === "search" && !param) return await handleSearch(url);
+      if (route === "search" && !param) return await handleSearch(url, env);
       if (route === "track" && param && !segments[3]) return await handleTrack(decodeURIComponent(param), env);
       if (route === "stream" && param && !segments[3]) return await handleStream(decodeURIComponent(param), url, request, env);
       if (route === "lyrics" && !param) return await handleLyrics(url);

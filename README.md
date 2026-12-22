@@ -114,7 +114,7 @@ npm run worker:deploy            # deploys worker/index.mjs as "sideb-api"
 | Route | Purpose |
 | --- | --- |
 | `GET /api/health` | Status and version |
-| `GET /api/search?q=&limit=` | YouTube Music song search |
+| `GET /api/search?q=&limit=` | YouTube Music song search (InnerTube search with the public search page HTML as fallback) |
 | `GET /api/track/:videoId` | Track metadata |
 | `GET /api/stream/:videoId?itag=` | Audio proxy; forwards `Range` requests (206) to googlevideo |
 | `GET /api/cover/:videoId` | Cover art, cached at the edge for 6 hours |
@@ -170,6 +170,16 @@ bound to the address that resolved them. A refused Worker egress is skipped for 
 and the last working region is preferred; if every region is refused the API answers
 `503 STREAM_BUSY`.
 
+Search uses the same egress logic. InnerTube's search POST is refused from datacenter
+addresses more aggressively than the player (Google's 403 "Sorry" page), so `searchSongsHtml`
+in `shared/innertube.mjs` fetches the public `music.youtube.com/search` page instead and reads
+the results from its embedded initial data — keeping the "Song" and "Video" rows and listing
+songs first. The Worker tries that HTML search on its own egress first and falls back to the
+pinned-region Durable Object (`/search` on the object), which uses the HTML path directly.
+Locally, `searchSongs` uses InnerTube and drops to the HTML path automatically if it fails.
+HTML results carry no album or duration; the player fills the duration in from the audio once
+the track loads.
+
 ### Notes
 
 - The local Node server (`npm run dev` / `npm start`) and the Worker share the same code in
@@ -178,9 +188,10 @@ and the last working region is preferred; if every region is refused the API ans
   audio fetches leave from the same address (googlevideo URLs are IP-bound). Workers handles
   egress itself through the Worker address or the pinned Durable Object.
 - **YouTube bot check on datacenter IPs** — YouTube periodically answers player calls from
-  datacenter address ranges with `LOGIN_REQUIRED: Sign in to confirm you’re not a bot`, and the
-  refusal can last hours and vary by address. The pinned-region Durable Object is the fallback
-  for the Worker; tracks that resolve stay cached per isolate for about 30 minutes.
+  datacenter address ranges with `LOGIN_REQUIRED: Sign in to confirm you’re not a bot` and
+  search calls with a 403 "Sorry" page, and the refusal can last hours and vary by address.
+  The pinned-region Durable Object is the fallback for the Worker; tracks that resolve stay
+  cached per isolate for about 30 minutes and search results for 5 minutes.
 - **Optional signed-in cookie** — if playback from the Worker is blocked for you, set a
   YouTube cookie as a Worker secret (never committed):
 
