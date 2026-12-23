@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Side B in production</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Manrope:wght@400;500;600;700&family=Sora:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --color-paper:       #08090c;
+      --color-paper-2:     #14161d;
+      --color-ink:         #f5f2ec;
+      --color-muted:       #a6a29a;
+      --color-soft:        #8f8b83;
+      --color-rule:        rgba(245,242,236,0.12);
+      --color-rule-solid:  rgba(245,242,236,0.25);
+      --color-accent:      #f2a85c;
+      --color-accent-tint: rgba(242,168,92,0.10);
+      --color-link:        #7ea6e8;
+      --font-sans:  'Manrope', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono:  'Sora', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1280px; width: 100%; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.75rem, 3vw + 1rem, 2.5rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 0.5rem;
+    }
+
+    .subtitle {
+      font-size: 0.95rem;
+      line-height: 1.5;
+      color: var(--color-muted);
+      max-width: 46rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .diagram-container { overflow-x: auto; }
+
+    svg { width: 100%; min-width: 1280px; display: block; }
+
+    @media print {
+      body { padding: 0; display: block; }
+      .diagram-container { overflow: visible; }
+      svg { min-width: 0; }
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: 1.1fr 1fr 0.9fr;
+      gap: 1.25rem;
+      margin-top: 1.5rem;
+    }
+
+    .card {
+      background: var(--color-paper-2);
+      border: 1px solid var(--color-rule);
+      border-radius: 6px;
+      padding: 0.875rem 1rem;
+      min-width: 0;
+    }
+
+    .card-title {
+      font-family: var(--font-mono);
+      font-size: 0.62rem;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.55rem;
+      display: flex;
+      align-items: baseline;
+      gap: 0.5rem;
+    }
+
+    .card-title .dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex: none;
+      align-self: center;
+    }
+
+    .card p {
+      font-size: 0.82rem;
+      line-height: 1.55;
+      color: var(--color-ink);
+      opacity: 0.86;
+    }
+
+    .card-num {
+      font-family: var(--font-serif);
+      font-style: italic;
+      font-size: 1.05rem;
+      color: var(--color-ink);
+    }
+
+    .footer {
+      margin-top: 1.75rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--color-rule);
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      letter-spacing: 0.05em;
+      color: var(--color-soft);
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+    }
+
+    .footer a { color: var(--color-link); text-decoration: none; }
+
+    @media (max-width: 820px) {
+      body { padding: 2rem 1.25rem; }
+      .cards { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+
+    <!-- Header -->
+    <div class="header">
+      <p class="eyebrow">Architecture · 35D2156 + local profile</p>
+      <h1>Side B in production</h1>
+      <p class="subtitle">How a browser request reaches YouTube Music and six lyrics sources: a React SPA on Vercel calls one same-origin Worker API, which falls back to a region-pinned Durable Object for egress the datacenter cannot make itself.</p>
+    </div>
+
+    <!-- Main diagram -->
+    <div class="diagram-container">
+      <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="side-b-architecture-title side-b-architecture-desc">
+        <title id="side-b-architecture-title">Side B in production</title>
+        <desc id="side-b-architecture-desc">Architecture diagram: the Side B app in the browser reads and writes local storage and calls the Vercel edge, which rewrites /api/* to the Cloudflare Worker API. The Worker imports shared clients for search, tracks, streams and lyrics, falls back to the Egress Durable Object when direct egress fails, and the shared clients reach YouTube Music and six keyless lyrics providers over HTTPS.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#a6a29a"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#f2a85c"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#7ea6e8"/>
+          </marker>
+        </defs>
+
+        <!-- Paper -->
+        <rect width="100%" height="100%" fill="#08090c"/>
+
+        <!-- ============================================================
+             ZONES (before arrows, labels, nodes)
+             ============================================================ -->
+        <rect x="40" y="136" width="192" height="348" rx="8" fill="rgba(245,242,236,0.02)" stroke="rgba(245,242,236,0.10)" stroke-width="0.8"/>
+        <rect x="110" y="140" width="52" height="12" rx="2" fill="#08090c"/>
+        <text x="136" y="149" fill="#a6a29a" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">BROWSER</text>
+
+        <rect x="504" y="136" width="484" height="348" rx="8" fill="rgba(245,242,236,0.02)" stroke="rgba(245,242,236,0.10)" stroke-width="0.8"/>
+        <rect x="712" y="140" width="68" height="12" rx="2" fill="#08090c"/>
+        <text x="746" y="149" fill="#a6a29a" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">CLOUDFLARE</text>
+
+        <rect x="1064" y="136" width="176" height="348" rx="8" fill="rgba(245,242,236,0.02)" stroke="rgba(245,242,236,0.10)" stroke-width="0.8"/>
+        <rect x="1110" y="140" width="84" height="12" rx="2" fill="#08090c"/>
+        <text x="1152" y="149" fill="#a6a29a" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">EXTERNAL APIS</text>
+
+        <!-- ============================================================
+             ARROWS (behind nodes)
+             ============================================================ -->
+        <!-- 1. App -> Local storage (in-process) -->
+        <line x1="136" y1="240" x2="136" y2="396" stroke="#a6a29a" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <!-- 2. App -> Vercel edge (HTTPS) -->
+        <line x1="216" y1="204" x2="280" y2="204" stroke="#7ea6e8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <!-- 3. Vercel edge -> Worker API (rewrite /api/*) -->
+        <line x1="408" y1="204" x2="520" y2="204" stroke="#7ea6e8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <!-- 4. Worker API -> Egress DO (dashed fallback) -->
+        <line x1="610" y1="240" x2="610" y2="396" stroke="#a6a29a" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <!-- 5. Worker API -> Shared clients (imports) -->
+        <line x1="700" y1="204" x2="772" y2="204" stroke="#a6a29a" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <!-- 6. Shared clients -> YouTube Music (HTTPS) -->
+        <line x1="972" y1="204" x2="1080" y2="204" stroke="#7ea6e8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <!-- 7. Egress DO -> Shared clients (imports, up the right side of the Worker) -->
+        <path d="M 700 412 H 828 Q 836 412 836 404 V 240" fill="none" stroke="#a6a29a" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <!-- 8. Shared clients -> Lyrics providers (lookup; elbow through the channel between zones) -->
+        <path d="M 888 240 V 304 Q 888 312 896 312 H 952 Q 960 312 960 320 V 412 Q 960 420 968 420 H 1080" fill="none" stroke="#a6a29a" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- ============================================================
+             ARROW LABELS (opaque paper masks; must not overlap later nodes)
+             ============================================================ -->
+        <!-- 1. READ · WRITE (vertical segment midpoint y=318; label sits right of the line) -->
+        <rect x="144" y="312" width="80" height="12" rx="2" fill="#08090c"/>
+        <text x="184" y="321" fill="#a6a29a" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">READ · WRITE</text>
+
+        <!-- 2. HTTPS -->
+        <rect x="226" y="184" width="44" height="12" rx="2" fill="#08090c"/>
+        <text x="248" y="193" fill="#7ea6e8" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS</text>
+
+        <!-- 3. REWRITE /API/* -->
+        <rect x="418" y="184" width="92" height="12" rx="2" fill="#08090c"/>
+        <text x="464" y="193" fill="#7ea6e8" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">REWRITE /API/*</text>
+
+        <!-- 4. FALLBACK (vertical segment midpoint y=318) -->
+        <rect x="618" y="312" width="60" height="12" rx="2" fill="#08090c"/>
+        <text x="648" y="321" fill="#a6a29a" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">FALLBACK</text>
+
+        <!-- 5. IMPORTS (Worker -> Shared) -->
+        <rect x="708" y="184" width="56" height="12" rx="2" fill="#08090c"/>
+        <text x="736" y="193" fill="#a6a29a" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">IMPORTS</text>
+
+        <!-- 6. SEARCH/AUDIO (kept clear of the External APIs zone border at x=1064) -->
+        <rect x="982" y="184" width="80" height="12" rx="2" fill="#08090c"/>
+        <text x="1022" y="193" fill="#7ea6e8" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SEARCH/AUDIO</text>
+
+        <!-- 7. IMPORTS (Egress DO -> Shared, beside the vertical run x=836, midpoint y=322) -->
+        <rect x="844" y="316" width="56" height="12" rx="2" fill="#08090c"/>
+        <text x="872" y="325" fill="#a6a29a" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">IMPORTS</text>
+
+        <!-- 8. LOOKUP (final horizontal run x=968..1080, midpoint x=1024; gap y=412..420) -->
+        <rect x="1000" y="400" width="48" height="12" rx="2" fill="#08090c"/>
+        <text x="1024" y="409" fill="#a6a29a" font-size="8" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">LOOKUP</text>
+
+        <!-- ============================================================
+             LOCAL DEV CALLOUT
+             ============================================================ -->
+        <text x="40" y="532" fill="#a6a29a" font-size="8" font-weight="500" font-family="'Sora', ui-monospace, monospace" letter-spacing="0.14em">LOCAL DEV</text>
+        <text x="40" y="556" fill="#f5f2ec" font-size="14" font-style="italic" font-family="'Instrument Serif', Georgia, serif">Run locally with npm run dev — server/index.mjs serves the same /api/* routes through Express.</text>
+
+        <!-- ============================================================
+             NODES
+             Pattern: opaque paper rect first (masks what is behind it),
+             then the styled rect, tag chip, name, sublabel.
+             ============================================================ -->
+
+        <!-- ── App (input) x=56..216 y=168..240 ─────────────────────── -->
+        <rect x="56" y="168" width="160" height="72" rx="6" fill="#08090c"/>
+        <rect x="56" y="168" width="160" height="72" rx="6" fill="rgba(166,162,154,0.10)" stroke="#8f8b83" stroke-width="1"/>
+        <rect x="64" y="178" width="28" height="12" rx="2" fill="transparent" stroke="rgba(143,139,131,0.45)" stroke-width="0.8"/>
+        <text x="78" y="187" fill="#8f8b83" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">APP</text>
+        <text x="136" y="209" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">Side B app</text>
+        <text x="136" y="225" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">React SPA · src/</text>
+
+        <!-- ── Local storage (store) x=56..216 y=396..468 ───────────── -->
+        <rect x="56" y="396" width="160" height="72" rx="6" fill="#08090c"/>
+        <rect x="56" y="396" width="160" height="72" rx="6" fill="rgba(245,242,236,0.05)" stroke="#a6a29a" stroke-width="1"/>
+        <rect x="64" y="406" width="40" height="12" rx="2" fill="transparent" stroke="rgba(166,162,154,0.45)" stroke-width="0.8"/>
+        <text x="84" y="415" fill="#a6a29a" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STORE</text>
+        <text x="136" y="437" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">Local storage</text>
+        <text x="136" y="453" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">IndexedDB · localStorage</text>
+
+        <!-- ── Vercel edge (external) x=280..408 y=168..240 ──────────── -->
+        <rect x="280" y="168" width="128" height="72" rx="6" fill="#08090c"/>
+        <rect x="280" y="168" width="128" height="72" rx="6" fill="rgba(245,242,236,0.03)" stroke="rgba(245,242,236,0.30)" stroke-width="1"/>
+        <rect x="288" y="178" width="36" height="12" rx="2" fill="transparent" stroke="rgba(245,242,236,0.18)" stroke-width="0.8"/>
+        <text x="306" y="187" fill="#8f8b83" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">HOST</text>
+        <text x="344" y="209" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">Vercel edge</text>
+        <text x="344" y="225" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">vercel.json · dist/</text>
+
+        <!-- ── Worker API (focal) x=520..700 y=168..240 ──────────────── -->
+        <rect x="520" y="168" width="180" height="72" rx="6" fill="#08090c"/>
+        <rect x="520" y="168" width="180" height="72" rx="6" fill="rgba(242,168,92,0.10)" stroke="#f2a85c" stroke-width="1"/>
+        <rect x="528" y="178" width="28" height="12" rx="2" fill="transparent" stroke="rgba(242,168,92,0.50)" stroke-width="0.8"/>
+        <text x="542" y="187" fill="#f2a85c" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">API</text>
+        <text x="610" y="209" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">Worker API</text>
+        <text x="610" y="225" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">worker/index.mjs</text>
+
+        <!-- ── Shared clients (backend) x=772..972 y=168..240 ────────── -->
+        <rect x="772" y="168" width="200" height="72" rx="6" fill="#08090c"/>
+        <rect x="772" y="168" width="200" height="72" rx="6" fill="#14161d" stroke="#f5f2ec" stroke-width="1"/>
+        <rect x="780" y="178" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,242,236,0.40)" stroke-width="0.8"/>
+        <text x="794" y="187" fill="#f5f2ec" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">LIB</text>
+        <text x="872" y="209" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">Shared clients</text>
+        <text x="872" y="225" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">shared/innertube.mjs · lyrics.mjs</text>
+
+        <!-- ── Egress DO (focal) x=520..700 y=396..468 ───────────────── -->
+        <rect x="520" y="396" width="180" height="72" rx="6" fill="#08090c"/>
+        <rect x="520" y="396" width="180" height="72" rx="6" fill="rgba(242,168,92,0.10)" stroke="#f2a85c" stroke-width="1"/>
+        <rect x="528" y="406" width="24" height="12" rx="2" fill="transparent" stroke="rgba(242,168,92,0.50)" stroke-width="0.8"/>
+        <text x="540" y="415" fill="#f2a85c" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">DO</text>
+        <text x="610" y="437" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">Egress DO</text>
+        <text x="610" y="453" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">worker/egress.mjs</text>
+
+        <!-- ── YouTube Music (external) x=1080..1224 y=168..240 ──────── -->
+        <rect x="1080" y="168" width="144" height="72" rx="6" fill="#08090c"/>
+        <rect x="1080" y="168" width="144" height="72" rx="6" fill="rgba(245,242,236,0.03)" stroke="rgba(245,242,236,0.30)" stroke-width="1"/>
+        <rect x="1088" y="178" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,242,236,0.18)" stroke-width="0.8"/>
+        <text x="1102" y="187" fill="#8f8b83" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+        <text x="1152" y="209" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">YouTube Music</text>
+        <text x="1152" y="225" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">music.youtube.com</text>
+
+        <!-- ── Lyrics providers (external) x=1080..1224 y=396..468 ───── -->
+        <rect x="1080" y="396" width="144" height="72" rx="6" fill="#08090c"/>
+        <rect x="1080" y="396" width="144" height="72" rx="6" fill="rgba(245,242,236,0.03)" stroke="rgba(245,242,236,0.30)" stroke-width="1"/>
+        <rect x="1088" y="406" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,242,236,0.18)" stroke-width="0.8"/>
+        <text x="1102" y="415" fill="#8f8b83" font-size="7" font-weight="500" font-family="'Sora', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+        <text x="1152" y="437" fill="#f5f2ec" font-size="12" font-weight="600" font-family="'Manrope', system-ui, sans-serif" text-anchor="middle">Lyrics providers</text>
+        <text x="1152" y="453" fill="#a6a29a" font-size="9" font-family="'Sora', ui-monospace, monospace" text-anchor="middle">6 providers · keyless</text>
+
+        <!-- ============================================================
+             LEGEND STRIP (bottom 60px: y 660..720)
+             ============================================================ -->
+        <line x1="40" y1="660" x2="1240" y2="660" stroke="rgba(245,242,236,0.12)" stroke-width="0.8"/>
+        <text x="40" y="694" fill="#a6a29a" font-size="8" font-weight="500" font-family="'Sora', ui-monospace, monospace" letter-spacing="0.14em">LEGEND</text>
+
+        <!-- Keys: 14x10 rects (or 28px arrow samples) at y=683..693; labels baseline y=693 -->
+        <rect x="112" y="683" width="14" height="10" rx="2" fill="rgba(242,168,92,0.10)" stroke="#f2a85c" stroke-width="1"/>
+        <text x="132" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">Focal core</text>
+
+        <rect x="220" y="683" width="14" height="10" rx="2" fill="#14161d" stroke="#f5f2ec" stroke-width="1"/>
+        <text x="240" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">Shared modules</text>
+
+        <rect x="352" y="683" width="14" height="10" rx="2" fill="rgba(245,242,236,0.05)" stroke="#a6a29a" stroke-width="1"/>
+        <text x="372" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">Local store</text>
+
+        <rect x="464" y="683" width="14" height="10" rx="2" fill="rgba(166,162,154,0.10)" stroke="#8f8b83" stroke-width="1"/>
+        <text x="484" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">Client app</text>
+
+        <rect x="572" y="683" width="14" height="10" rx="2" fill="rgba(245,242,236,0.03)" stroke="rgba(245,242,236,0.30)" stroke-width="1"/>
+        <text x="592" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">External service</text>
+
+        <line x1="704" y1="688" x2="732" y2="688" stroke="#7ea6e8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="738" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">HTTPS call</text>
+
+        <line x1="828" y1="688" x2="856" y2="688" stroke="#a6a29a" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="862" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">In-process call</text>
+
+        <line x1="968" y1="688" x2="996" y2="688" stroke="#a6a29a" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="1002" y="693" fill="#a6a29a" font-size="8.5" font-family="'Manrope', system-ui, sans-serif">Egress fallback</text>
+      </svg>
+    </div>
+
+    <!-- Summary cards -->
+    <div class="cards">
+      <div class="card">
+        <h2 class="card-title"><span class="dot" style="background:#7ea6e8"></span>Request path</h2>
+        <p>The browser only ever calls its own origin. <strong>/api/*</strong> requests are rewritten by Vercel to the Worker, so search, track, stream, cover and lyrics share one HTTPS path with no CORS setup on the client.</p>
+      </div>
+      <div class="card">
+        <h2 class="card-title"><span class="dot" style="background:#f2a85c"></span>Egress fallback</h2>
+        <p>Search, track and stream try the Worker's own egress first. When YouTube's bot check refuses it, the request is handed to the <span class="card-num">Egress</span> Durable Object pinned to a working region (<strong>weur</strong>, <strong>afr</strong>, <strong>me</strong>) for the next five minutes.</p>
+      </div>
+      <div class="card">
+        <h2 class="card-title"><span class="dot" style="background:#a6a29a"></span>Keyless upstreams</h2>
+        <p>YouTube Music is read through its public search page and InnerTube (VISIONOS, iOS fallback); lyrics come from six providers in preference order. No API keys or secrets are stored in the Worker.</p>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <div class="footer">
+      <span>Side B · architecture at 35d2156 · skin: side-b (local profile)</span>
+      <span>Code: <a href="../README.md">README</a> · <a href="../worker/index.mjs">worker</a> · <a href="../shared/">shared/</a></span>
+    </div>
+  </div>
+</body>
+</html>
