@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Side B / Music Site banner" width="100%">
+  <img src="docs/banner.webp" alt="Side B 8.5.x banner — still in beta" width="100%">
 </p>
 
 <p align="center">
