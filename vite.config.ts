@@ -1,9 +1,24 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      // Serve the repository's architecture diagram from the deployed site as /architecture.html.
+      name: "emit-architecture-diagram",
+      apply: "build",
+      generateBundle() {
+        this.emitFile({
+          type: "asset",
+          fileName: "architecture.html",
+          source: readFileSync(new URL("./docs/architecture.html", import.meta.url)),
+        });
+      },
+    },
+  ],
   resolve: {
     alias: {
       // jsmediatags' "browser" field points at a file that is not published; use the CJS build instead.
