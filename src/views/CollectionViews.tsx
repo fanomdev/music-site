@@ -1,14 +1,17 @@
-import { useMemo, type CSSProperties } from "react";
+import { useEffect, useMemo, type CSSProperties } from "react";
 import {
   ArrowLeft,
   GalleryHorizontalEnd,
   Heart,
+  Link2,
   MoreHorizontal,
   Pencil,
   Play,
+  RefreshCw,
   Search,
   Shuffle,
   Trash2,
+  Youtube,
 } from "lucide-react";
 import type { Track } from "../types";
 import { artistAccent, primaryArtist } from "../data/catalog";
@@ -51,7 +54,21 @@ function BackButton({ label = "Back" }: { label?: string }) {
 export function PlaylistView({ id }: { id: string }) {
   const playlist = useStore((state) => state.playlists.find((item) => item.id === id));
   const playlistsVersion = useStore((state) => state.playlists);
+  const refreshing = useStore((state) => state.refreshingPlaylistId === id);
   const tracks = useMemo(() => (playlist ? store.tracks(playlist.trackIds) : []), [playlist, playlistsVersion]);
+
+  const linked = Boolean(playlist && playlist.source === "youtube" && playlist.linked && playlist.youtubePlaylistId);
+  const linkedId = playlist?.id;
+  const linkedYoutubeId = playlist?.youtubePlaylistId;
+  const lastRefreshedAt = playlist?.refreshedAt;
+
+  // Linked playlists re-read the YouTube playlist on open when the last sync is more than five minutes old.
+  useEffect(() => {
+    if (!linked || !linkedId) return;
+    const stale = !lastRefreshedAt || Date.now() - lastRefreshedAt > 5 * 60_000;
+    if (stale) void store.refreshLinkedPlaylist(linkedId, { silent: true });
+    // Intentionally keyed on playlist identity only: a refresh updates `lastRefreshedAt` and must not loop.
+  }, [linked, linkedId, linkedYoutubeId]);
 
   if (!playlist) {
     return (
@@ -69,6 +86,7 @@ export function PlaylistView({ id }: { id: string }) {
   }
 
   const totalSeconds = tracks.reduce((sum, track) => sum + (track.duration || 0), 0);
+  const isYouTube = playlist.source === "youtube";
 
   const rename = () => {
     const name = window.prompt("Playlist name", playlist.name);
@@ -101,12 +119,24 @@ export function PlaylistView({ id }: { id: string }) {
           <PlaylistMosaic playlist={playlist} className="collection-mosaic" />
         </div>
         <div className="collection-info">
-          <span className="eyebrow">Playlist · {relativeDay(playlist.createdAt)}</span>
+          <span className="eyebrow">
+            {isYouTube ? (
+              <>
+                <Youtube size={13} /> YouTube playlist · {linked ? "Linked" : "Snapshot"}
+              </>
+            ) : (
+              <>Playlist · {relativeDay(playlist.createdAt)}</>
+            )}
+          </span>
           <h1 className="display collection-title">{playlist.name}</h1>
-          <p className="collection-desc">{playlist.description || "No description yet — make it yours."}</p>
+          <p className="collection-desc">
+            {playlist.description || "No description yet — make it yours."}
+          </p>
           <p className="collection-meta">
             {pluralize(tracks.length, "song")}
             {totalSeconds > 0 && <> · {formatTime(totalSeconds, totalSeconds >= 3600)}</>}
+            {isYouTube && linked && <> · Refreshed {relativeDay(playlist.refreshedAt || playlist.createdAt).toLowerCase()}</>}
+            {isYouTube && !linked && <> · Copied {relativeDay(playlist.createdAt).toLowerCase()}</>}
           </p>
           <div className="collection-actions">
             <button
@@ -128,33 +158,84 @@ export function PlaylistView({ id }: { id: string }) {
             >
               <Shuffle size={16} /> Shuffle
             </button>
+            {linked && (
+              <button
+                type="button"
+                className="glass-chip glass-chip-lg"
+                disabled={refreshing}
+                onClick={() => void store.refreshLinkedPlaylist(playlist.id)}
+              >
+                {refreshing ? <span className="spinner" aria-hidden="true" /> : <RefreshCw size={16} />} {refreshing ? "Refreshing…" : "Refresh"}
+              </button>
+            )}
             <ActionMenu
               label={`Options for playlist ${playlist.name}`}
               trigger={<MoreHorizontal size={19} />}
               triggerClassName="icon-btn-lg"
               actions={[
+                ...(linked
+                  ? [
+                      {
+                        label: "Refresh from YouTube",
+                        icon: <RefreshCw size={16} />,
+                        onSelect: () => void store.refreshLinkedPlaylist(playlist.id),
+                      },
+                    ]
+                  : []),
                 { label: "Rename playlist", icon: <Pencil size={16} />, onSelect: rename },
                 { label: "Edit description", icon: <Pencil size={16} />, onSelect: changeDescription },
                 { label: "Delete playlist", icon: <Trash2 size={16} />, danger: true, separatorBefore: true, onSelect: remove },
               ]}
             />
           </div>
+          {isYouTube && (
+            <p className="collection-linked-note">
+              {linked ? (
+                <>
+                  <Link2 size={13} /> Linked to YouTube Music — the song list refreshes whenever you open this playlist. Songs can't be added or removed here.
+                </>
+              ) : (
+                <>
+                  <Youtube size={13} /> Snapshot copied from YouTube Music — the song list is yours to edit, reorder or remove.
+                </>
+              )}
+            </p>
+          )}
         </div>
       </header>
 
       {tracks.length === 0 ? (
         <div className="empty-card">
           <div>
-            <strong>This playlist is empty.</strong>
-            <p>Add songs from Search, your Library, or the ••• menu on any track.</p>
+            <strong>{linked ? "No playable songs in this linked playlist." : isYouTube ? "No playable songs in this YouTube playlist." : "This playlist is empty."}</strong>
+            <p>
+              {linked
+                ? "Refresh to check YouTube again. The YouTube playlist may be private, empty or unavailable in your region."
+                : isYouTube
+                  ? "The YouTube playlist may be private, empty or unavailable in your region."
+                  : "Add songs from Search, your Library, or the ••• menu on any track."}
+            </p>
           </div>
           <div className="empty-card-actions">
-            <button type="button" className="glass-chip glass-chip-lg" onClick={() => store.navigate({ view: "search" })}>
-              <Search size={15} /> Find songs
-            </button>
-            <button type="button" className="glass-chip glass-chip-lg" onClick={() => store.navigate({ view: "library" })}>
-              Open library
-            </button>
+            {linked ? (
+              <button
+                type="button"
+                className="glass-chip glass-chip-lg"
+                disabled={refreshing}
+                onClick={() => void store.refreshLinkedPlaylist(playlist.id)}
+              >
+                {refreshing ? <span className="spinner" aria-hidden="true" /> : <RefreshCw size={15} />} {refreshing ? "Refreshing…" : "Refresh"}
+              </button>
+            ) : (
+              <>
+                <button type="button" className="glass-chip glass-chip-lg" onClick={() => store.navigate({ view: "search" })}>
+                  <Search size={15} /> Find songs
+                </button>
+                <button type="button" className="glass-chip glass-chip-lg" onClick={() => store.navigate({ view: "library" })}>
+                  Open library
+                </button>
+              </>
+            )}
           </div>
         </div>
       ) : (
@@ -162,7 +243,7 @@ export function PlaylistView({ id }: { id: string }) {
           tracks={tracks}
           showIndex
           showAlbum
-          onRemove={(track) => store.removeFromPlaylist(playlist.id, track.id)}
+          onRemove={linked ? undefined : (track) => store.removeFromPlaylist(playlist.id, track.id)}
           removeLabel="Remove from playlist"
           allowLocalRemove
         />

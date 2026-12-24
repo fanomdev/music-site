@@ -1044,3 +1044,54 @@
     display: none;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Home → mirrored YouTube history note, and YouTube playlist notes
+   -------------------------------------------------------------------------- */
+
+.shelf-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 18px 20px;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.shelf-note > svg {
+  flex: none;
+  color: var(--text-3);
+}
+
+.shelf-note > span:not(.spinner) {
+  flex: 1;
+  min-width: 180px;
+}
+
+.shelf-note .spinner {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.collection-linked-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  max-width: 62ch;
+  margin-top: 14px;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.collection-linked-note svg {
+  flex: none;
+  margin-top: 3px;
+  color: rgb(var(--accent-rgb));
+}

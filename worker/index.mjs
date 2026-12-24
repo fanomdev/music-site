@@ -14,9 +14,27 @@
  *                                         refuses the Worker's own egress)
  *   GET  /api/cover/:videoId             (cached at the edge for 6 hours)
  *   GET  /api/lyrics?title=&artist=&album=&duration=&isrc=&videoId=&provider=
+ *   GET  /api/account/profile            (Authorization: Bearer <Google OAuth token>)
+ *   GET  /api/account/playlists          (Authorization: Bearer <Google OAuth token>)
+ *   GET  /api/account/history            (Authorization: Bearer <Google OAuth token>)
+ *   GET  /api/playlist?list=<id>         (public playlists; Bearer token for the listener's own)
+ *   GET  /api/video-types?ids=<a,b,…>    (music label of up to 40 videos, anonymous)
  */
 
-import { PlaybackError, getTrack, openStream, searchSongsHtml, setSessionCookie } from "../shared/innertube.mjs";
+import {
+  AccountError,
+  MUSIC_TYPE_BATCH,
+  PlaybackError,
+  getAccountHistory,
+  getAccountPlaylists,
+  getAccountProfile,
+  getMusicTypes,
+  getPlaylistTracks,
+  getTrack,
+  openStream,
+  searchSongsHtml,
+  setSessionCookie,
+} from "../shared/innertube.mjs";
 import { resolveLyrics } from "../shared/lyrics.mjs";
 
 export { Egress } from "./egress.mjs";
@@ -49,7 +67,7 @@ function corsHeaders(base) {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Range, Content-Type, Accept",
+  "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization",
   "Access-Control-Expose-Headers":
     "Content-Length, Content-Range, Accept-Ranges, X-SideB-Itag, X-SideB-Bitrate, X-SideB-Title",
   "Access-Control-Max-Age": "86400",
@@ -368,6 +386,102 @@ async function handleLyrics(url) {
 
 
 /* ------------------------------------------------------------------ */
+/* Signed-in account                                                   */
+/* ------------------------------------------------------------------ */
+
+// The browser sends its Google OAuth access token as `Authorization: Bearer …` for account routes.
+// The Worker only relays it to YouTube Music for that request; it is not stored or logged.
+function accountErrorStatus(code) {
+  if (code === "AUTH_REQUIRED" || code === "AUTH_EXPIRED") return 401;
+  if (code === "SCOPE_MISSING") return 403;
+  if (code === "PLAYLIST_UNAVAILABLE") return 404;
+  if (code === "INVALID_PLAYLIST") return 400;
+  return 502;
+}
+
+function accountErrorBody(error) {
+  if (error instanceof AccountError) return { error: error.code, message: error.message };
+  return { error: "ACCOUNT_UNAVAILABLE", message: "YouTube Music did not answer right now." };
+}
+
+/**
+ * Run an account lookup on the Worker's own egress, falling back to a pinned-region Durable
+ * Object when YouTube refuses the Worker's address. Auth and input errors are returned as-is.
+ */
+async function runAccountTask(env, auth, fallbackPath, task) {
+  let failure = { status: 502, data: { error: "ACCOUNT_UNAVAILABLE", message: "YouTube Music did not answer right now." } };
+  try {
+    return json(await task());
+  } catch (error) {
+    failure = { status: accountErrorStatus(error?.code), data: accountErrorBody(error) };
+    if (error instanceof AccountError && error.code !== "ACCOUNT_UNAVAILABLE") return json(failure.data, failure.status);
+  }
+  if (env?.EGRESS) {
+    for (const hint of orderedHints()) {
+      try {
+        const res = await egressStub(env, hint).fetch(`https://egress.internal${fallbackPath}`, {
+          headers: auth ? { Authorization: auth } : {},
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data) {
+          preferredHint = hint;
+          return json(data);
+        }
+        if (data) failure = { status: res.status, data };
+        if (res.status === 400 || res.status === 401 || res.status === 403) break;
+      } catch {
+        // Try the next region.
+      }
+    }
+  }
+  return json(failure.data, failure.status);
+}
+
+function handleAccountProfile(request, env) {
+  const auth = request.headers.get("authorization") || "";
+  if (!auth.trim()) return json({ error: "AUTH_REQUIRED", message: "Sign in with Google to continue." }, 401);
+  return runAccountTask(env, auth, "/account/profile", async () => ({ profile: await getAccountProfile(auth) }));
+}
+
+function handleAccountPlaylists(request, env) {
+  const auth = request.headers.get("authorization") || "";
+  if (!auth.trim()) return json({ error: "AUTH_REQUIRED", message: "Sign in with Google to continue." }, 401);
+  return runAccountTask(env, auth, "/account/playlists", async () => ({ playlists: await getAccountPlaylists(auth) }));
+}
+
+function handleAccountHistory(request, env) {
+  const auth = request.headers.get("authorization") || "";
+  if (!auth.trim()) return json({ error: "AUTH_REQUIRED", message: "Sign in with Google to continue." }, 401);
+  return runAccountTask(env, auth, "/account/history", async () => ({ sections: await getAccountHistory(auth) }));
+}
+
+function handlePlaylist(url, request, env) {
+  const list = String(url.searchParams.get("list") || "").trim();
+  if (!/^[A-Za-z0-9_-]{2,100}$/.test(list)) {
+    return json({ error: "INVALID_PLAYLIST", message: "That playlist link is not valid." }, 400);
+  }
+  const auth = request.headers.get("authorization") || "";
+  return runAccountTask(env, auth, `/playlist?list=${encodeURIComponent(list)}`, async () => ({
+    playlist: await getPlaylistTracks(list, auth),
+  }));
+}
+
+// Anonymous: the music label (song / music video / other) of up to MUSIC_TYPE_BATCH videos, used
+// to keep imported YouTube playlists to songs. The browser sends one small batch per call.
+function handleVideoTypes(url, env) {
+  const ids = String(url.searchParams.get("ids") || "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (ids.length === 0 || ids.length > MUSIC_TYPE_BATCH || ids.some((id) => !/^[A-Za-z0-9_-]{11}$/.test(id))) {
+    return json({ error: "INVALID_REQUEST", message: "Ask for up to 40 video ids at a time." }, 400);
+  }
+  return runAccountTask(env, "", `/video-types?ids=${encodeURIComponent(ids.join(","))}`, async () => ({
+    types: await getMusicTypes(ids),
+  }));
+}
+
+/* ------------------------------------------------------------------ */
 /* Router                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -401,6 +515,13 @@ export default {
       if (route === "track" && param && !segments[3]) return await handleTrack(decodeURIComponent(param), env);
       if (route === "stream" && param && !segments[3]) return await handleStream(decodeURIComponent(param), url, request, env);
       if (route === "lyrics" && !param) return await handleLyrics(url);
+      if (route === "playlist" && !param) return await handlePlaylist(url, request, env);
+      if (route === "video-types" && !param) return await handleVideoTypes(url, env);
+      if (route === "account" && param && !segments[3]) {
+        if (param === "profile") return await handleAccountProfile(request, env);
+        if (param === "playlists") return await handleAccountPlaylists(request, env);
+        if (param === "history") return await handleAccountHistory(request, env);
+      }
 
       return json({ error: "NOT_FOUND", message: "Unknown API route." }, 404);
     } catch (error) {

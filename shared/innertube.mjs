@@ -4,6 +4,8 @@
  * Search:  WEB_REMIX (songs filter)
  * Streams: VISIONOS 1.04 player response, with IOS 20.10.4 as fallback
  *          (audio formats 139/140 mp4, 249/250/251 webm/opus)
+ * Account: TVHTML5 with the listener's OAuth token (profile, library playlists, watch history);
+ *          public playlists stay anonymous on WEB_REMIX
  *
  * Nothing here needs an account or an API key. Audio URLs are short-lived, so they are resolved
  * on demand and proxied through the local server or the Cloudflare Worker (both keep Range
@@ -643,6 +645,577 @@ export async function openStream(videoId, { itag, range } = {}) {
   throw lastError || new PlaybackError("STREAM_UNAVAILABLE", "The stream could not be resolved right now.");
 }
 
+/* ------------------------------------------------------------------ */
+/* Signed-in account (OAuth access token supplied by the browser)      */
+/* ------------------------------------------------------------------ */
+
+// The browser obtains a Google OAuth access token with the `youtube` scope (Google Identity
+// Services token flow, public client id, no client secret). InnerTube refuses the narrower
+// `youtube.readonly` scope for account data with ACCESS_TOKEN_SCOPE_INSUFFICIENT, so the full
+// scope is required even though Side B only makes read requests. The host forwards the token here
+// as a Bearer token for the length of one request and it is never stored or logged server-side.
+class AccountError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "AccountError";
+    this.code = code;
+  }
+}
+
+const ACCOUNT_TIMEOUT_MS = 15000;
+const ACCOUNT_MAX_PAGES = 25;
+
+function bearerToken(token) {
+  return String(token || "").trim().replace(/^Bearer\s+/i, "");
+}
+
+function requireToken(token) {
+  const clean = bearerToken(token);
+  if (!clean) throw new AccountError("AUTH_REQUIRED", "Sign in with Google to continue.");
+  return clean;
+}
+
+function webRemixContext() {
+  const now = new Date();
+  const stamp = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}${String(now.getUTCDate()).padStart(2, "0")}`;
+  return {
+    client: { clientName: "WEB_REMIX", clientVersion: `1.${stamp}.01.00`, hl: "en", gl: "US" },
+    user: {},
+  };
+}
+
+// YouTube Music's web, Android and iOS clients now answer 400 INVALID_ARGUMENT to OAuth tokens;
+// only the TV client still accepts them, and only for the library, playlists and watch history.
+const TV_CLIENT = { clientName: "TVHTML5", clientVersion: "7.20250101.00.00", hl: "en", gl: "US" };
+const TV_USER_AGENT = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+const SCOPE_REFUSED = /insufficient (authentication )?scopes|ACCESS_TOKEN_SCOPE_INSUFFICIENT|SCOPE_INSUFFICIENT/i;
+
+/** Anonymous read of the public YouTube Music catalog. Never carries an OAuth token. */
+async function musicPost(endpoint, body) {
+  let response;
+  try {
+    response = await fetch(`${YT_MUSIC_API}/${endpoint}?prettyPrint=false`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://music.youtube.com",
+        Referer: "https://music.youtube.com/",
+      },
+      body: JSON.stringify({ context: webRemixContext(), ...body }),
+      signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
+    });
+  } catch {
+    throw new AccountError("ACCOUNT_UNAVAILABLE", "YouTube Music is not reachable right now.");
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new AccountError("ACCOUNT_UNAVAILABLE", "YouTube Music did not answer right now.");
+  }
+  return response.json();
+}
+
+/**
+ * Reads on behalf of the signed-in listener through the TV client, which is the only client that
+ * accepts OAuth tokens.
+ */
+async function tvPost(endpoint, body, token, { playlist = false } = {}) {
+  const clean = requireToken(token);
+  let response;
+  try {
+    response = await fetch(`${YT_MUSIC_API}/${endpoint}?alt=json`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://music.youtube.com",
+        Referer: "https://music.youtube.com/",
+        "User-Agent": TV_USER_AGENT,
+        "X-Goog-Request-Time": String(Math.floor(Date.now() / 1000)),
+        Authorization: `Bearer ${clean}`,
+      },
+      body: JSON.stringify({ context: { client: TV_CLIENT, user: {} }, ...body }),
+      signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
+    });
+  } catch {
+    throw new AccountError("ACCOUNT_UNAVAILABLE", "YouTube Music is not reachable right now.");
+  }
+  if (!response.ok) {
+    const type = response.headers.get("content-type") || "";
+    // Browsing a playlist id that doesn't exist comes back as 400 "invalid argument".
+    if (playlist && response.status === 400 && type.includes("json")) {
+      await response.body?.cancel().catch(() => {});
+      throw new AccountError("PLAYLIST_UNAVAILABLE", "That playlist isn't available. It may be private or deleted.");
+    }
+    if (response.status === 404) {
+      await response.body?.cancel().catch(() => {});
+      throw new AccountError("PLAYLIST_UNAVAILABLE", "That playlist isn't available. It may be private or deleted.");
+    }
+    // A 403 JSON body means the token was refused: either it expired, or Google granted a
+    // narrower scope than InnerTube requires (`youtube.readonly` is not enough). A 403 HTML page
+    // is YouTube's datacenter "Sorry" page, which another egress can get around.
+    if (response.status === 403 && type.includes("json")) {
+      const raw = await response.text().catch(() => "");
+      if (SCOPE_REFUSED.test(raw)) {
+        throw new AccountError("SCOPE_MISSING", "Google didn't grant access to your YouTube account. Sign in again and allow access.");
+      }
+      throw new AccountError("AUTH_EXPIRED", "Your Google sign-in has expired. Sign in again to continue.");
+    }
+    await response.body?.cancel().catch(() => {});
+    if (response.status === 401) {
+      throw new AccountError("AUTH_EXPIRED", "Your Google sign-in has expired. Sign in again to continue.");
+    }
+    throw new AccountError("ACCOUNT_UNAVAILABLE", "YouTube Music did not answer right now.");
+  }
+  return response.json();
+}
+
+/*
+ * Songs only
+ *
+ * YouTube Music labels every video with a musicVideoType. Songs (ATV), official music videos (OMV)
+ * and the listener's own uploads belong to music; user uploads, Shorts, podcast episodes and
+ * official-source pieces are videos. Public playlist rows carry the label inline; own playlists
+ * read through the TV client do not, so those videos are looked up one at a time through the
+ * anonymous "next" queue, which opens with the requested video. The browser asks for those
+ * lookups in small batches (MUSIC_TYPE_BATCH) so one request never fans out to too many fetches.
+ */
+export const MUSIC_TYPE_BATCH = 40;
+const MUSIC_TYPE_WORKERS = 6;
+const MUSIC_TYPE_TTL = 6 * 60 * 60 * 1000;
+const MUSIC_TYPE_CACHE_MAX = 4000;
+const musicTypeCache = new Map();
+
+function musicTypeOf(root) {
+  return (
+    collectByKey(root, "musicVideoType").find((value) => typeof value === "string" && value.startsWith("MUSIC_VIDEO_TYPE_")) || ""
+  );
+}
+
+async function lookupMusicType(videoId) {
+  const hit = musicTypeCache.get(videoId);
+  if (hit && Date.now() - hit.at < MUSIC_TYPE_TTL) return hit.type;
+  let json = null;
+  for (let attempt = 0; attempt < 2 && !json; attempt += 1) {
+    try {
+      json = await musicPost("next", { videoId });
+    } catch (error) {
+      // One quick retry: a single refused lookup shouldn't fail the whole playlist.
+      if (attempt === 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
+  const panel = collectByKey(json, "playlistPanelRenderer")[0];
+  const entry = (panel?.contents || [])
+    .map((item) => item?.playlistPanelVideoRenderer)
+    .find((item) => item?.navigationEndpoint?.watchEndpoint?.videoId === videoId);
+  // No matching queue entry means YouTube didn't say: report nothing rather than guess.
+  const type = entry ? musicTypeOf(entry) : "";
+  if (type) {
+    if (musicTypeCache.size >= MUSIC_TYPE_CACHE_MAX) musicTypeCache.clear();
+    musicTypeCache.set(videoId, { type, at: Date.now() });
+  }
+  return type;
+}
+
+/**
+ * musicVideoType for each video of a small batch, keyed by video id. A video YouTube has no label
+ * for is left out of the result. Network or upstream failures throw, so the caller can retry.
+ */
+export async function getMusicTypes(videoIds) {
+  const ids = Array.from(new Set((Array.isArray(videoIds) ? videoIds : []).map((id) => String(id || "").trim()))).filter(
+    (id) => /^[A-Za-z0-9_-]{11}$/.test(id),
+  );
+  const types = {};
+  let cursor = 0;
+  let failure = null;
+  const worker = async () => {
+    while (cursor < ids.length && !failure) {
+      const id = ids[cursor];
+      cursor += 1;
+      try {
+        const type = await lookupMusicType(id);
+        if (type) types[id] = type;
+      } catch (error) {
+        failure = error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MUSIC_TYPE_WORKERS, ids.length) }, worker));
+  if (failure) throw failure;
+  return types;
+}
+
+function collectByKey(root, key) {
+  const found = [];
+  (function walk(node) {
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    if (Object.prototype.hasOwnProperty.call(node, key)) found.push(node[key]);
+    for (const value of Object.values(node)) walk(value);
+  })(root);
+  return found;
+}
+
+function runsText(value) {
+  if (!value) return "";
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value.runs)) return value.runs.map((run) => run?.text || "").join("").trim();
+  return String(value.simpleText || value.content || "").trim();
+}
+
+function largestThumbUrl(thumbnails) {
+  if (!Array.isArray(thumbnails) || thumbnails.length === 0) return "";
+  return thumbnails[thumbnails.length - 1]?.url || "";
+}
+
+function findContinuationToken(root) {
+  for (const item of collectByKey(root, "continuationItemRenderer")) {
+    const token = item?.continuationEndpoint?.continuationCommand?.token;
+    if (typeof token === "string" && token) return token;
+  }
+  let legacy = "";
+  (function walk(node) {
+    if (legacy) return;
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key.startsWith("next") && key.endsWith("ContinuationData") && typeof value?.continuation === "string" && value.continuation) {
+        legacy = value.continuation;
+        return;
+      }
+    }
+    for (const value of Object.values(node)) walk(value);
+  })(root);
+  return legacy;
+}
+
+/**
+ * Parse one row of a public playlist (web client). Rows carry the title, artist, album and
+ * duration in different column combinations depending on the list, so the fields are classified by
+ * their links and text shape rather than by a fixed column index.
+ */
+function parsePlaylistRow(item) {
+  if (!item || typeof item !== "object") return null;
+  const columns = (item.flexColumns || []).map((column) => column?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []);
+  let titleIndex = columns.findIndex((runs) => runs.some((run) => run?.navigationEndpoint?.watchEndpoint?.videoId));
+  if (titleIndex < 0) titleIndex = 0;
+  const titleRuns = columns[titleIndex] || [];
+  const title = titleRuns.map((run) => run?.text || "").join("").trim();
+  const videoId =
+    titleRuns.map((run) => run?.navigationEndpoint?.watchEndpoint?.videoId).find(Boolean) ||
+    item.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+    item.playlistItemData?.videoId ||
+    "";
+  if (!title || !videoId) return null;
+
+  const groups = [];
+  for (let index = 0; index < columns.length; index += 1) {
+    if (index === titleIndex) continue;
+    let current = [];
+    for (const run of columns[index]) {
+      const text = run?.text || "";
+      if (text.trim() === "•") {
+        if (current.join("").trim()) groups.push(current.join("").trim());
+        current = [];
+      } else {
+        current.push(text);
+      }
+    }
+    if (current.join("").trim()) groups.push(current.join("").trim());
+  }
+  for (const column of item.fixedColumns || []) {
+    const text = runsText(column?.musicResponsiveListItemFixedColumnRenderer?.text);
+    if (text) groups.push(text);
+  }
+  const durationText = groups.find((group) => /^\d{1,2}(?::\d{2}){1,2}$/.test(group)) || "";
+  const meta = groups.filter(
+    (group) =>
+      group !== durationText &&
+      !/^(song|video|single|album|ep)$/i.test(group) &&
+      !/\b(views?|plays?)$/i.test(group),
+  );
+  return {
+    id: `yt:${videoId}`,
+    videoId,
+    title,
+    artist: meta[0] || "Unknown artist",
+    album: meta[1] || "",
+    duration: parseDurationText(durationText),
+    durationText,
+    cover: compactThumbnail(videoId),
+    source: "youtube",
+    audioUrl: `/api/stream/${videoId}`,
+  };
+}
+
+function normalizePlaylistId(value) {
+  const raw = String(value || "").trim();
+  const id = raw.startsWith("VL") ? raw.slice(2) : raw;
+  return /^[A-Za-z0-9_-]{2,100}$/.test(id) ? id : "";
+}
+
+/*
+ * TV-client tiles carry their thumbnail, duration badge and text lines in different renderers
+ * from the web client: `header.tileHeaderRenderer` holds the thumbnails and overlays, and
+ * `metadata.tileMetadataRenderer` holds the title and the lines (channel, views, age…).
+ */
+function readTvTile(tile) {
+  const meta = tile?.metadata?.tileMetadataRenderer || {};
+  const titleNode = meta.title || {};
+  const texts = [];
+  for (const line of meta.lines || []) {
+    for (const item of line?.lineRenderer?.items || []) {
+      const text = item?.lineItemRenderer?.text;
+      if (!text) continue;
+      // Icon items have no text; view counts and "N tracks" read better from the accessibility label.
+      const value = String(text.accessibility?.accessibilityData?.label || "").trim() || runsText(text);
+      if (value) texts.push(value);
+    }
+  }
+  const header = tile?.header?.tileHeaderRenderer || {};
+  let durationText = "";
+  for (const overlay of header.thumbnailOverlays || []) {
+    const text = runsText(overlay?.thumbnailOverlayTimeStatusRenderer?.text);
+    if (/^\d{1,2}(?::\d{2}){1,2}$/.test(text)) {
+      durationText = text;
+      break;
+    }
+  }
+  const command = tile?.onSelectCommand || {};
+  // Long-form history entries and playlist rows use watchEndpoint; Shorts use reelWatchEndpoint.
+  const videoId = command.watchEndpoint?.videoId || command.reelWatchEndpoint?.videoId || "";
+  const browseId =
+    titleNode.runs?.map((run) => run?.navigationEndpoint?.browseEndpoint?.browseId).find(Boolean) ||
+    command.browseEndpoint?.browseId ||
+    "";
+  return {
+    title: runsText(titleNode),
+    texts,
+    durationText,
+    videoId,
+    browseId,
+    thumbnails: header.thumbnail?.thumbnails || [],
+  };
+}
+
+function tvTrackFromTile(tile) {
+  const info = readTvTile(tile);
+  if (!info.title || !info.videoId) return null;
+  const durationText = info.durationText;
+  return {
+    id: `yt:${info.videoId}`,
+    videoId: info.videoId,
+    title: info.title,
+    artist: info.texts[0] || "Unknown artist",
+    album: "",
+    duration: parseDurationText(durationText),
+    durationText,
+    cover: compactThumbnail(info.videoId),
+    source: "youtube",
+    audioUrl: `/api/stream/${info.videoId}`,
+  };
+}
+
+// Library browse ids: VLLM (liked music), VLSS (auto "Sounds") and VLRD… (radios) are not playlists.
+const USER_PLAYLIST_BROWSE_ID = /^VL(?:PL|OLAK)/;
+
+function tvPlaylistFromTile(tile) {
+  const info = readTvTile(tile);
+  if (!info.title || !USER_PLAYLIST_BROWSE_ID.test(info.browseId)) return null;
+  const playlistId = normalizePlaylistId(info.browseId);
+  if (!playlistId) return null;
+  const countText = info.texts.find((text) => /^\d[\d,]*\s+(?:songs?|tracks?)$/i.test(text)) || "";
+  const count = countText ? Number(countText.replace(/\D/g, "")) : 0;
+  // Drop "Playlist", view counts and track counts so the subtitle is just the owner's name.
+  const subtitle =
+    info.texts.find((text) => !/^(playlist|album|single|ep)$/i.test(text) && !/\b(views?|songs?|tracks?)$/i.test(text)) || "";
+  return {
+    playlistId,
+    title: info.title,
+    count,
+    subtitle,
+    thumbnail: largestThumbUrl(info.thumbnails),
+  };
+}
+
+/** The signed-in listener's name, handle and avatar from the account list. */
+export async function getAccountProfile(token) {
+  const json = await tvPost("account/accounts_list", {}, token);
+  const items = collectByKey(json, "accountItem").filter((item) => item && !item.isDisabled);
+  const account = items.find((item) => item.isSelected) || items[0] || null;
+  if (!account) return { name: "", handle: "", photo: "" };
+  return {
+    name: runsText(account.accountName),
+    handle: runsText(account.channelHandle),
+    photo: largestThumbUrl(account.accountPhoto?.thumbnails),
+  };
+}
+
+/** Playlists saved in the signed-in listener's YouTube Music library. */
+export async function getAccountPlaylists(token, limit = 100) {
+  const json = await tvPost("browse", { browseId: "FEmusic_liked_playlists" }, token);
+  const results = [];
+  const seen = new Set();
+  const collect = (root) => {
+    for (const tile of collectByKey(root, "tileRenderer")) {
+      const parsed = tvPlaylistFromTile(tile);
+      if (!parsed || seen.has(parsed.playlistId)) continue;
+      seen.add(parsed.playlistId);
+      results.push(parsed);
+    }
+  };
+  const grid = collectByKey(json, "gridRenderer")[0] || json;
+  collect(grid);
+  const used = new Set();
+  let next = findContinuationToken(grid) || findContinuationToken(json);
+  for (let page = 0; next && !used.has(next) && page < ACCOUNT_MAX_PAGES && results.length < limit; page += 1) {
+    used.add(next);
+    const more = await tvPost("browse", { continuation: next }, token);
+    const source = collectByKey(more, "gridContinuation")[0] || more;
+    collect(source);
+    next = findContinuationToken(source) || findContinuationToken(more);
+  }
+  return results.slice(0, limit);
+}
+
+/**
+ * Public playlist read through the anonymous web client. Returns null when YouTube answers with
+ * its empty stub (no header, no shelf, no rows), which is what a missing or private playlist gets.
+ */
+async function getPublicPlaylistTracks(id) {
+  const first = await musicPost("browse", { browseId: `VL${id}` });
+  const shelf = collectByKey(first, "musicPlaylistShelfRenderer")[0] || null;
+  const header =
+    collectByKey(first, "musicDetailHeaderRenderer")[0] ||
+    collectByKey(first, "musicResponsiveHeaderRenderer")[0] ||
+    collectByKey(first, "musicEditablePlaylistDetailHeaderRenderer")[0]?.header?.musicDetailHeaderRenderer ||
+    null;
+  const title = header ? runsText(header.title) : "";
+
+  const tracks = [];
+  const musicTypes = {};
+  const seen = new Set();
+  const addRows = (root) => {
+    for (const item of collectResponsiveItems(root)) {
+      const row = parsePlaylistRow(item);
+      if (row && !seen.has(row.videoId)) {
+        seen.add(row.videoId);
+        tracks.push(row);
+        const type = musicTypeOf(item);
+        if (type) musicTypes[row.videoId] = type;
+      }
+    }
+  };
+  addRows(shelf || first);
+  if (!header && !shelf && tracks.length === 0) return null;
+  const used = new Set();
+  let next = findContinuationToken(shelf || first);
+  for (let page = 0; next && !used.has(next) && page < ACCOUNT_MAX_PAGES; page += 1) {
+    used.add(next);
+    const more = await musicPost("browse", { continuation: next });
+    const source = collectByKey(more, "musicPlaylistShelfContinuation")[0] || more;
+    addRows(source);
+    next = findContinuationToken(source) || findContinuationToken(more);
+  }
+  return { playlistId: id, title, tracks, musicTypes };
+}
+
+/**
+ * Playlist read through the TV client, which also reaches the listener's private playlists. TV
+ * tiles carry no musicVideoType, so `musicTypes` stays empty and the browser looks the songs up.
+ */
+async function getTvPlaylistTracks(id, token) {
+  const first = await tvPost("browse", { browseId: `VL${id}` }, token, { playlist: true });
+  const twoColumn = collectByKey(first, "twoColumnRenderer")[0] || null;
+  const title = runsText(twoColumn?.leftColumn?.entityMetadataRenderer?.title);
+  const list = twoColumn?.rightColumn?.playlistVideoListRenderer || null;
+
+  const tracks = [];
+  const seen = new Set();
+  const addTiles = (root) => {
+    for (const tile of collectByKey(root, "tileRenderer")) {
+      const row = tvTrackFromTile(tile);
+      if (row && !seen.has(row.videoId)) {
+        seen.add(row.videoId);
+        tracks.push(row);
+      }
+    }
+  };
+  addTiles(list || first);
+  const used = new Set();
+  let next = findContinuationToken(list || first);
+  for (let page = 0; next && !used.has(next) && page < ACCOUNT_MAX_PAGES; page += 1) {
+    used.add(next);
+    const more = await tvPost("browse", { continuation: next }, token);
+    const source = collectByKey(more, "playlistVideoListContinuation")[0] || more;
+    addTiles(source);
+    next = findContinuationToken(source) || findContinuationToken(more);
+  }
+  return { playlistId: id, title, tracks, musicTypes: {} };
+}
+
+/**
+ * Tracks of one playlist with each song's music label (`musicTypes`, keyed by video id) so the
+ * caller can leave out videos. A public playlist is read anonymously in one go, which also labels
+ * every row; a private, unlisted or deleted one answers anonymously with an empty stub, so with a
+ * token the TV client reads the listener's own playlists instead. `VL` is YouTube Music's browse
+ * id prefix for playlists.
+ */
+export async function getPlaylistTracks(playlistId, token = "") {
+  const id = normalizePlaylistId(playlistId);
+  if (!id) throw new AccountError("INVALID_PLAYLIST", "That playlist link is not valid.");
+  const auth = bearerToken(token);
+  try {
+    const shared = await getPublicPlaylistTracks(id);
+    if (shared) return shared;
+  } catch (error) {
+    if (!auth) throw error;
+  }
+  if (!auth) throw new AccountError("PLAYLIST_UNAVAILABLE", "That playlist isn't available. It may be private or deleted.");
+  return getTvPlaylistTracks(id, token);
+}
+
+const ACCOUNT_HISTORY_PAGES = 3;
+
+/**
+ * The signed-in listener's watch history from their YouTube account (`FEhistory`, the same list
+ * YouTube shows under History; it mixes Shorts and long-form videos, and info tiles such as
+ * "Your watch history has been paused" are skipped because they carry no video). YouTube Music's
+ * own music-only history is not readable with an OAuth token. Only reading is supported: YouTube
+ * offers no public endpoint to write the watch history.
+ */
+export async function getAccountHistory(token, limit = 45) {
+  const json = await tvPost("browse", { browseId: "FEhistory" }, token);
+  const tracks = [];
+  const seen = new Set();
+  const collect = (root) => {
+    for (const tile of collectByKey(root, "tileRenderer")) {
+      const row = tvTrackFromTile(tile);
+      if (row && !seen.has(row.videoId)) {
+        seen.add(row.videoId);
+        tracks.push(row);
+      }
+    }
+  };
+  const grid = collectByKey(json, "gridRenderer")[0] || json;
+  collect(grid);
+  const used = new Set();
+  let next = findContinuationToken(grid) || findContinuationToken(json);
+  for (let page = 0; next && !used.has(next) && page < ACCOUNT_HISTORY_PAGES && tracks.length < limit; page += 1) {
+    used.add(next);
+    const more = await tvPost("browse", { continuation: next }, token);
+    const source = collectByKey(more, "gridContinuation")[0] || more;
+    collect(source);
+    next = findContinuationToken(source) || findContinuationToken(more);
+  }
+  return tracks.length > 0 ? [{ label: "Recently watched", tracks: tracks.slice(0, limit) }] : [];
+}
+
 /** Raw upstream request for the audio proxy. Supports byte ranges. */
 export async function fetchUpstreamAudio(url, range) {
   const headers = { "User-Agent": userAgentForUrl(url) };
@@ -658,4 +1231,4 @@ export async function fetchUpstreamAudio(url, range) {
   }
 }
 
-export { PlaybackError };
+export { PlaybackError, AccountError };

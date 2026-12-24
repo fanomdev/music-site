@@ -15,10 +15,26 @@
  *   /stream?id=&range=&itag=   resolve + proxy audio bytes
  *   /track?id=                 track metadata
  *   /search?q=&limit=          HTML search (InnerTube's search POST is refused from datacenter IPs)
+ *   /account/profile, /account/playlists, /account/history, /playlist?list=
+ *                              signed-in account lookups and playlist reads (Bearer token in
+ *                              the Authorization header, forwarded by the Worker)
+ *   /video-types?ids=          music label of a small batch of videos (anonymous)
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { PlaybackError, getTrack, openStream, searchSongsHtml, setSessionCookie } from "../shared/innertube.mjs";
+import {
+  AccountError,
+  PlaybackError,
+  getAccountHistory,
+  getAccountPlaylists,
+  getAccountProfile,
+  getMusicTypes,
+  getPlaylistTracks,
+  getTrack,
+  openStream,
+  searchSongsHtml,
+  setSessionCookie,
+} from "../shared/innertube.mjs";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -61,6 +77,40 @@ export class Egress extends DurableObject {
         return json({ error: "SEARCH_UNAVAILABLE", detail: "Search page returned no songs." }, 502);
       } catch (error) {
         return json({ error: "SEARCH_UNAVAILABLE", detail: error?.message || String(error) }, 502);
+      }
+    }
+
+    // Signed-in account lookups and playlist reads, when YouTube refuses the Worker's own egress.
+    // The OAuth token is forwarded from the Worker for this single call and never stored here.
+    if (
+      url.pathname === "/account/profile" ||
+      url.pathname === "/account/playlists" ||
+      url.pathname === "/account/history" ||
+      url.pathname === "/playlist" ||
+      url.pathname === "/video-types"
+    ) {
+      const auth = request.headers.get("authorization") || "";
+      try {
+        if (url.pathname === "/video-types") return json({ types: await getMusicTypes(String(url.searchParams.get("ids") || "").split(",")) });
+        if (url.pathname === "/account/profile") return json({ profile: await getAccountProfile(auth) });
+        if (url.pathname === "/account/playlists") return json({ playlists: await getAccountPlaylists(auth) });
+        if (url.pathname === "/account/history") return json({ sections: await getAccountHistory(auth) });
+        return json({ playlist: await getPlaylistTracks(String(url.searchParams.get("list") || ""), auth) });
+      } catch (error) {
+        if (error instanceof AccountError) {
+          const status =
+            error.code === "AUTH_REQUIRED" || error.code === "AUTH_EXPIRED"
+              ? 401
+              : error.code === "SCOPE_MISSING"
+                ? 403
+                : error.code === "PLAYLIST_UNAVAILABLE"
+                  ? 404
+                  : error.code === "INVALID_PLAYLIST"
+                    ? 400
+                    : 502;
+          return json({ error: error.code, message: error.message }, status);
+        }
+        return json({ error: "ACCOUNT_UNAVAILABLE", message: "YouTube Music did not answer right now." }, 502);
       }
     }
 

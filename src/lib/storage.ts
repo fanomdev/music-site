@@ -1,4 +1,4 @@
-import { isLyricsProvider, type PersistedState } from "../types";
+import { isLyricsProvider, type AccountProfile, type PersistedState, type Playlist } from "../types";
 
 const KEY = "sideb.state.v1";
 
@@ -8,6 +8,38 @@ const REMOVED_PLAYLISTS = new Set(["seed:after-hours"]);
 
 function isKeptTrackId(id: unknown): id is string {
   return typeof id === "string" && !id.startsWith(REMOVED_TRACK_PREFIX);
+}
+
+function cleanPlaylist(playlist: Playlist): Playlist {
+  const next: Playlist = {
+    ...playlist,
+    trackIds: Array.isArray(playlist.trackIds) ? playlist.trackIds.filter(isKeptTrackId) : [],
+  };
+  if (next.source !== "youtube") {
+    delete next.source;
+    delete next.youtubePlaylistId;
+    delete next.linked;
+    delete next.refreshedAt;
+    return next;
+  }
+  if (typeof next.youtubePlaylistId !== "string" || !/^[A-Za-z0-9_-]{2,100}$/.test(next.youtubePlaylistId)) {
+    delete next.youtubePlaylistId;
+    next.linked = false;
+  }
+  next.linked = Boolean(next.linked);
+  if (typeof next.refreshedAt !== "number" || !Number.isFinite(next.refreshedAt)) delete next.refreshedAt;
+  return next;
+}
+
+function cleanAccount(raw: unknown): AccountProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Partial<AccountProfile>;
+  if (typeof value.name !== "string" || !value.name.trim()) return null;
+  return {
+    name: value.name.trim(),
+    handle: typeof value.handle === "string" ? value.handle : "",
+    photo: typeof value.photo === "string" ? value.photo : "",
+  };
 }
 
 export function loadPersisted(): PersistedState | null {
@@ -25,10 +57,7 @@ export function loadPersisted(): PersistedState | null {
       playlists: Array.isArray(parsed.playlists)
         ? parsed.playlists
             .filter((playlist) => playlist && !REMOVED_PLAYLISTS.has(playlist.id))
-            .map((playlist) => ({
-              ...playlist,
-              trackIds: Array.isArray(playlist.trackIds) ? playlist.trackIds.filter(isKeptTrackId) : [],
-            }))
+            .map(cleanPlaylist)
         : [],
       tracks:
         parsed.tracks && typeof parsed.tracks === "object"
@@ -49,6 +78,8 @@ export function loadPersisted(): PersistedState | null {
       lastTrackId: isKeptTrackId(parsed.lastTrackId) ? parsed.lastTrackId : null,
       queueIds: Array.isArray(parsed.queueIds) ? parsed.queueIds.filter(isKeptTrackId) : [],
       queueIndex: Number.isInteger(parsed.queueIndex) ? Number(parsed.queueIndex) : 0,
+      historySource: parsed.historySource === "youtube" ? "youtube" : "local",
+      account: cleanAccount(parsed.account),
     };
   } catch {
     return null;

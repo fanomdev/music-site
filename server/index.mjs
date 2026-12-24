@@ -5,7 +5,20 @@ import http from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { PlaybackError, getTrack, openStream, searchSongs, setSessionCookie } from "../shared/innertube.mjs";
+import {
+  AccountError,
+  MUSIC_TYPE_BATCH,
+  PlaybackError,
+  getAccountHistory,
+  getAccountPlaylists,
+  getAccountProfile,
+  getMusicTypes,
+  getPlaylistTracks,
+  getTrack,
+  openStream,
+  searchSongs,
+  setSessionCookie,
+} from "../shared/innertube.mjs";
 import { resolveLyrics } from "../shared/lyrics.mjs";
 
 // googlevideo URLs are bound to the IP that requested them. Preferring IPv6 keeps InnerTube calls
@@ -225,6 +238,105 @@ app.get("/api/lyrics", async (req, res) => {
   } catch (error) {
     console.error("[lyrics]", error.message);
     res.status(502).json({ error: "LYRICS_UNAVAILABLE", message: "Lyrics lookup failed.", detail: error.message });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Signed-in account (Google OAuth token from the browser)             */
+/* ------------------------------------------------------------------ */
+
+// The browser sends its access token as `Authorization: Bearer …`. It is relayed to YouTube Music
+// for this request only — never stored, cached or logged.
+function sendAccountError(res, error) {
+  if (error instanceof AccountError) {
+    const status =
+      error.code === "AUTH_REQUIRED" || error.code === "AUTH_EXPIRED"
+        ? 401
+        : error.code === "SCOPE_MISSING"
+          ? 403
+          : error.code === "PLAYLIST_UNAVAILABLE"
+            ? 404
+            : error.code === "INVALID_PLAYLIST"
+              ? 400
+              : 502;
+    res.status(status).json({ error: error.code, message: error.message });
+    return;
+  }
+  res.status(502).json({ error: "ACCOUNT_UNAVAILABLE", message: "YouTube Music did not answer right now." });
+}
+
+function requireAuth(req, res) {
+  const auth = String(req.headers.authorization || "");
+  if (!auth.trim()) {
+    res.status(401).json({ error: "AUTH_REQUIRED", message: "Sign in with Google to continue." });
+    return "";
+  }
+  return auth;
+}
+
+app.get("/api/account/profile", async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    res.json({ profile: await getAccountProfile(auth) });
+  } catch (error) {
+    sendAccountError(res, error);
+  }
+});
+
+app.get("/api/account/playlists", async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    res.json({ playlists: await getAccountPlaylists(auth) });
+  } catch (error) {
+    sendAccountError(res, error);
+  }
+});
+
+app.get("/api/account/history", async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    res.json({ sections: await getAccountHistory(auth) });
+  } catch (error) {
+    sendAccountError(res, error);
+  }
+});
+
+app.get("/api/playlist", async (req, res) => {
+  const list = String(req.query.list || "").trim();
+  if (!/^[A-Za-z0-9_-]{2,100}$/.test(list)) {
+    res.status(400).json({ error: "INVALID_PLAYLIST", message: "That playlist link is not valid." });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    res.json({ playlist: await getPlaylistTracks(list, String(req.headers.authorization || "")) });
+  } catch (error) {
+    sendAccountError(res, error);
+  }
+});
+
+// Anonymous: the music label (song / music video / other) of up to MUSIC_TYPE_BATCH videos, used
+// to keep imported YouTube playlists to songs. The browser sends one small batch per call.
+app.get("/api/video-types", async (req, res) => {
+  const ids = String(req.query.ids || "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (ids.length === 0 || ids.length > MUSIC_TYPE_BATCH || ids.some((id) => !/^[A-Za-z0-9_-]{11}$/.test(id))) {
+    res.status(400).json({ error: "INVALID_REQUEST", message: "Ask for up to 40 video ids at a time." });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    res.json({ types: await getMusicTypes(ids) });
+  } catch (error) {
+    sendAccountError(res, error);
   }
 });
 

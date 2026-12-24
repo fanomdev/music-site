@@ -1,4 +1,4 @@
-import { Heart, Home, LibraryBig, ListMusic, Plus, Search, Settings2, Upload } from "lucide-react";
+import { Heart, Home, LibraryBig, ListMusic, Plus, Search, Settings2, Upload, UserRound } from "lucide-react";
 import type { ViewName } from "../types";
 import { cx } from "../lib/format";
 import { store, useStore } from "../state/store";
@@ -16,6 +16,8 @@ export function Sidebar() {
   const playlists = useStore((state) => state.playlists);
   const likes = useStore((state) => state.likes.length);
   const localCount = useStore((state) => state.localTracks.length);
+  const account = useStore((state) => state.account);
+  const signedIn = useStore((state) => Boolean(state.accountToken && state.account));
 
   return (
     <aside className="sidebar" aria-label="Sidebar">
@@ -84,6 +86,24 @@ export function Sidebar() {
       </div>
 
       <div className="side-foot">
+        {signedIn && account && (
+          <button
+            type="button"
+            className="side-profile"
+            onClick={() => store.setOverlay("settings", true)}
+            aria-label={`Google account — ${account.name || "signed in"}. Open account settings`}
+            title="Google account"
+          >
+            <span className="side-profile-avatar" aria-hidden="true">
+              {account.photo ? <img src={account.photo} alt="" referrerPolicy="no-referrer" /> : <UserRound size={16} />}
+            </span>
+            <span className="side-profile-text">
+              <b>{account.name || "Google account"}</b>
+              <em>{account.handle || "Signed in with Google"}</em>
+            </span>
+            <Settings2 size={15} className="side-profile-gear" aria-hidden="true" />
+          </button>
+        )}
         <button type="button" className="side-action" onClick={() => store.setOverlay("import", true)}>
           <Upload size={16} />
           <span>Import files</span>
@@ -92,7 +112,7 @@ export function Sidebar() {
           <Settings2 size={16} />
           <span>Settings</span>
         </button>
-        <p className="side-note">Local only · nothing is uploaded</p>
+        {!signedIn && <p className="side-note">Local only · nothing is uploaded</p>}
       </div>
     </aside>
   );

@@ -1,5 +1,5 @@
-import { useMemo, type CSSProperties } from "react";
-import { ChevronRight, Heart, Pause, Play, Search, Sparkles } from "lucide-react";
+import { useEffect, useMemo, type CSSProperties } from "react";
+import { AlertCircle, ChevronRight, Heart, Pause, Play, RefreshCw, Search, Sparkles } from "lucide-react";
 import { CATALOG_TRACKS, STARTER_IDS, primaryArtist } from "../data/catalog";
 import { coverOf } from "../lib/color";
 import { formatTime, pluralize } from "../lib/format";
@@ -38,6 +38,17 @@ export function HomeView() {
   const localTracks = useStore((state) => state.localTracks);
   const likes = useStore((state) => state.likes);
   const accent = useStore((state) => state.accent);
+  const historySource = useStore((state) => state.historySource);
+  const account = useStore((state) => state.account);
+  const accountToken = useStore((state) => state.accountToken);
+  const accountHistory = useStore((state) => state.accountHistory);
+
+  // Home mirrors the signed-in YouTube account's watch history only while a Google session is live.
+  const mirror = historySource === "youtube" && Boolean(account && accountToken);
+
+  useEffect(() => {
+    if (mirror) store.ensureAccountHistory();
+  }, [mirror]);
 
   const featured = current || store.track("yt:5UZ4V16d8eU") || CATALOG_TRACKS[0];
 
@@ -46,9 +57,24 @@ export function HomeView() {
     [history],
   );
 
-  const startShelf = recent.length > 0
-    ? recent
-    : store.tracks(STARTER_IDS);
+  const mirrorSections = useMemo(
+    () =>
+      mirror
+        ? accountHistory.sections.slice(0, 5).map((section) => ({
+            label: section.label,
+            tracks: section.tracks.slice(0, 14),
+          }))
+        : [],
+    [mirror, accountHistory.sections],
+  );
+
+  const mirrorTracks = mirrorSections[0]?.tracks || [];
+  const hasRecent = mirror ? mirrorTracks.length > 0 : recent.length > 0;
+  const startShelf = mirror
+    ? mirrorTracks
+    : recent.length > 0
+      ? recent
+      : store.tracks(STARTER_IDS);
 
   const lateNight = store.tracks([
     "yt:DdI598gKkKw",
@@ -106,7 +132,7 @@ export function HomeView() {
           <div className="hero-copy">
             <span className="hero-pill">
               <Sparkles size={13} />
-              {featuredIsCurrent ? "Continue listening" : recent.length > 0 ? `Because you listen to ${primaryArtist(featured.artist)}` : "Start here — a few favourites from the catalog"}
+              {featuredIsCurrent ? "Continue listening" : hasRecent ? `Because you listen to ${primaryArtist(featured.artist)}` : "Start here — a few favourites from the catalog"}
             </span>
             <h2 className="hero-title">{featured.title}</h2>
             <p className="hero-sub">
@@ -124,7 +150,7 @@ export function HomeView() {
                 }}
               >
                 {heroPlaying ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" />}
-                {heroPlaying ? "Pause" : featuredIsCurrent ? "Resume" : recent.length > 0 ? "Keep listening" : "Play featured"}
+                {heroPlaying ? "Pause" : featuredIsCurrent ? "Resume" : hasRecent ? "Keep listening" : "Play featured"}
               </button>
               <button type="button" className="glass-chip glass-chip-lg" onClick={() => store.navigate({ view: "now" })}>
                 Open player
@@ -139,17 +165,62 @@ export function HomeView() {
         </section>
       )}
 
-      <section className="shelf" aria-label={recent.length > 0 ? "Recently played" : "Start here"}>
-        <SectionHead
-          title={recent.length > 0 ? "Recently played" : "Start here"}
-          subtitle={recent.length > 0 ? "Pick up where you left off" : "Fresh picks from the catalog to get you going"}
-        />
-        <div className="card-rail">
-          {startShelf.map((track) => (
-            <TrackCard key={track.id} track={track} context={startShelf} />
-          ))}
-        </div>
-      </section>
+      {mirror ? (
+        mirrorSections.length > 0 ? (
+          mirrorSections.map((section, index) => (
+            <section key={`${section.label}-${index}`} className="shelf" aria-label={index === 0 ? "Recently played" : section.label}>
+              <SectionHead
+                title={index === 0 ? "Recently played" : section.label}
+                subtitle={index === 0 && section.label ? `${section.label} · from your YouTube account` : "From your YouTube account"}
+                action={index === 0 ? { label: "History settings", onClick: () => store.setOverlay("settings", true) } : undefined}
+              />
+              <div className="card-rail">
+                {section.tracks.map((track) => (
+                  <TrackCard key={track.id} track={track} context={section.tracks} />
+                ))}
+              </div>
+            </section>
+          ))
+        ) : (
+          <section className="shelf" aria-label="Recently played">
+            <SectionHead
+              title="Recently played"
+              subtitle="From your YouTube account"
+              action={{ label: "History settings", onClick: () => store.setOverlay("settings", true) }}
+            />
+            {accountHistory.status === "error" ? (
+              <div className="shelf-note" role="status">
+                <AlertCircle size={16} />
+                <span>{accountHistory.message || "Couldn't load your YouTube history."}</span>
+                <button type="button" className="glass-chip glass-chip-sm" onClick={() => void store.loadAccountHistory(true)}>
+                  <RefreshCw size={13} /> Retry
+                </button>
+              </div>
+            ) : accountHistory.status === "ready" ? (
+              <div className="shelf-note">
+                <span>No songs in your YouTube watch history yet. Play some music on YouTube and it'll appear here.</span>
+              </div>
+            ) : (
+              <div className="shelf-note" role="status">
+                <span className="spinner" aria-hidden="true" />
+                <span>Reading your YouTube history…</span>
+              </div>
+            )}
+          </section>
+        )
+      ) : (
+        <section className="shelf" aria-label={recent.length > 0 ? "Recently played" : "Start here"}>
+          <SectionHead
+            title={recent.length > 0 ? "Recently played" : "Start here"}
+            subtitle={recent.length > 0 ? "Pick up where you left off" : "Fresh picks from the catalog to get you going"}
+          />
+          <div className="card-rail">
+            {startShelf.map((track) => (
+              <TrackCard key={track.id} track={track} context={startShelf} />
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="shelf" aria-label="Made for you">
         <SectionHead

@@ -1,6 +1,10 @@
 import { useSyncExternalStore } from "react";
 import type {
+  AccountPlaylist,
+  AccountProfile,
   HistoryEntry,
+  HistorySection,
+  HistorySource,
   LyricLine,
   LyricsFont,
   LyricsProvider,
@@ -15,6 +19,8 @@ import type {
   ViewName,
 } from "../types";
 import { ARTIST_ACCENTS, CATALOG_BY_ID, SEED_PLAYLISTS, STARTER_IDS } from "../data/catalog";
+import { ApiError, fetchHistory, fetchPlaylist, fetchPlaylists, fetchProfile } from "../lib/account";
+import { clearStoredToken, loadStoredToken, requestGoogleToken, revokeToken, type GoogleToken } from "../lib/auth";
 import { DEFAULT_ACCENT, coverOf, extractAccent, peekAccent, type AccentPair } from "../lib/color";
 import { clamp, uid } from "../lib/format";
 import { importLocalFiles, loadLocalTracks, removeLocalRecord } from "../lib/local";
@@ -83,6 +89,29 @@ export function viewTitle(view: ViewName): string {
 
 export type OverlayName = "queue" | "import" | "settings" | "newPlaylist";
 
+export interface AccountHistoryState {
+  status: "idle" | "loading" | "ready" | "error";
+  sections: HistorySection[];
+  message?: string;
+  loadedAt?: number;
+}
+
+export interface AccountPlaylistsState {
+  status: "idle" | "loading" | "ready" | "error";
+  items: AccountPlaylist[];
+  message?: string;
+}
+
+/** Snapshot copies the songs into Side B; linked re-reads the YouTube playlist when opened. */
+export type PlaylistImportMode = "snapshot" | "linked";
+
+export type ImportPlaylistResult = { ok: true; playlist: Playlist } | { ok: false; message: string };
+
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
+
 export interface AppState {
   route: Route;
   initialized: boolean;
@@ -116,6 +145,15 @@ export interface AppState {
   toasts: Toast[];
   overlays: Record<OverlayName, boolean>;
   playlistPicker: { trackId: string | null };
+
+  // Google account (session token lives in sessionStorage; nothing is stored server-side)
+  historySource: HistorySource;
+  account: AccountProfile | null;
+  accountToken: GoogleToken | null;
+  accountBusy: boolean;
+  accountHistory: AccountHistoryState;
+  accountPlaylists: AccountPlaylistsState;
+  refreshingPlaylistId: string | null;
 }
 
 type Listener = () => void;
@@ -135,6 +173,9 @@ export class PlayerStore {
   private lyricsCache = new Map<string, LyricsResult>();
   private lyricsInflight = new Map<string, Promise<LyricsResult>>();
   private initPromise: Promise<void> | null = null;
+  private historyRequest = 0;
+  private playlistsRequest = 0;
+  private refreshAttempts = new Map<string, number>();
 
   constructor() {
     this.state = {
@@ -164,6 +205,13 @@ export class PlayerStore {
       toasts: [],
       overlays: { queue: false, import: false, settings: false, newPlaylist: false },
       playlistPicker: { trackId: null },
+      historySource: "local",
+      account: null,
+      accountToken: null,
+      accountBusy: false,
+      accountHistory: { status: "idle", sections: [] },
+      accountPlaylists: { status: "idle", items: [] },
+      refreshingPlaylistId: null,
     };
     this.audio = new Audio();
     this.audio.preload = "auto";
@@ -231,6 +279,11 @@ export class PlayerStore {
     this.audio.volume = volume;
     this.audio.muted = false;
 
+    // 5) A Google session lasts for this browser session only: the token lives in sessionStorage,
+    // so without one the mirrored history preference falls back to Side B's own history.
+    const storedToken = loadStoredToken();
+    const rememberedAccount = storedToken ? persisted?.account || null : null;
+
     this.setState({
       initialized: true,
       likes: persisted?.likes || [],
@@ -248,8 +301,12 @@ export class PlayerStore {
       style: persisted?.style || "glass",
       lyricsFont: persisted?.lyricsFont || "sans",
       lyricsProvider: persisted?.lyricsProvider || "auto",
+      accountToken: storedToken,
+      account: rememberedAccount,
+      historySource: storedToken && persisted?.historySource === "youtube" && rememberedAccount ? "youtube" : "local",
     });
 
+    if (storedToken) void this.restoreAccount(storedToken, this.state.historySource === "youtube");
     if (this.state.shuffle && queue.length > 1) this.rebuildOrder(Math.max(0, queueIndex));
     if (current) {
       // Prepare the first track without autoplaying (browsers block audio before a gesture).
@@ -462,6 +519,8 @@ export class PlayerStore {
       lastTrackId: state.current?.id || null,
       queueIds: state.queue.map((track) => track.id),
       queueIndex: state.queueIndex,
+      historySource: state.historySource,
+      account: state.account,
     };
     savePersisted(snapshot);
   }
@@ -995,6 +1054,280 @@ export class PlayerStore {
       ),
     }));
     this.persist();
+  };
+
+  /* ------------------------------ Google account ------------------------------ */
+
+  /** True when Home's history shelf mirrors the signed-in YouTube account. */
+  isMirroringHistory = (): boolean =>
+    this.state.historySource === "youtube" && Boolean(this.state.accountToken && this.state.account);
+
+  /**
+   * On init: confirm a restored session token still works. If Google rejects it (a transient failure keeps it), sign out and
+   * go back to Side B's own history.
+   */
+  private restoreAccount = async (token: GoogleToken, wantHistory: boolean): Promise<void> => {
+    try {
+      const profile = await fetchProfile(token.accessToken);
+      if (this.state.accountToken?.accessToken !== token.accessToken) return;
+      this.setState({ account: profile });
+      this.persist();
+      if (wantHistory && this.isMirroringHistory()) void this.loadAccountHistory();
+    } catch (error) {
+      if (this.state.accountToken?.accessToken !== token.accessToken) return;
+      // Only a rejected token ends the session; a transient server or network failure keeps it
+      // for the next request to confirm.
+      const rejected =
+        error instanceof ApiError &&
+        (error.code === "AUTH_EXPIRED" || error.code === "AUTH_REQUIRED" || error.code === "SCOPE_MISSING");
+      if (!rejected) return;
+      clearStoredToken();
+      this.setState({
+        accountToken: null,
+        account: null,
+        historySource: "local",
+        accountHistory: { status: "idle", sections: [] },
+        accountPlaylists: { status: "idle", items: [] },
+      });
+      this.persist();
+    }
+  };
+
+  signIn = async (): Promise<void> => {
+    if (this.state.accountBusy) return;
+    this.setState({ accountBusy: true });
+    let token: GoogleToken;
+    try {
+      token = await requestGoogleToken("select_account");
+    } catch (error) {
+      this.setState({ accountBusy: false });
+      this.toast(errorMessage(error, "Sign-in didn't complete. Try again."), "error");
+      return;
+    }
+    try {
+      const profile = await fetchProfile(token.accessToken);
+      this.setState({ accountToken: token, account: profile, accountBusy: false });
+      this.persist();
+      this.toast(`Signed in as ${profile.name || "your Google account"}`, "success");
+      if (this.state.historySource === "youtube") void this.loadAccountHistory(true);
+    } catch (error) {
+      clearStoredToken();
+      void revokeToken(token.accessToken);
+      this.setState({ accountBusy: false });
+      this.toast(
+        error instanceof ApiError ? error.message : "Signed in, but your YouTube profile couldn't be read. Try again.",
+        "error",
+      );
+    }
+  };
+
+  signOut = (): void => {
+    const token = this.state.accountToken;
+    clearStoredToken();
+    if (token?.accessToken) void revokeToken(token.accessToken);
+    this.historyRequest += 1;
+    this.playlistsRequest += 1;
+    this.refreshAttempts.clear();
+    this.setState({
+      accountToken: null,
+      account: null,
+      accountBusy: false,
+      historySource: "local",
+      accountHistory: { status: "idle", sections: [] },
+      accountPlaylists: { status: "idle", items: [] },
+      refreshingPlaylistId: null,
+    });
+    this.persist();
+    this.toast("Signed out — Home shows Side B history again");
+  };
+
+  /** The signed-in token is no longer accepted: drop the session and fall back to Side B history. */
+  private handleAuthLoss(): void {
+    clearStoredToken();
+    this.historyRequest += 1;
+    this.playlistsRequest += 1;
+    this.setState({
+      accountToken: null,
+      account: null,
+      accountBusy: false,
+      historySource: "local",
+      accountHistory: { status: "idle", sections: [] },
+      accountPlaylists: { status: "idle", items: [] },
+      refreshingPlaylistId: null,
+    });
+    this.persist();
+    this.toast("Your Google sign-in has ended. Sign in again to see your YouTube account.", "error");
+  }
+
+  setHistorySource = (source: HistorySource): void => {
+    if (source === this.state.historySource) return;
+    if (source === "youtube" && !(this.state.accountToken && this.state.account)) {
+      this.toast("Sign in with Google to mirror your YouTube history.", "error");
+      return;
+    }
+    this.setState({ historySource: source });
+    this.persist();
+    if (source === "youtube") {
+      const { status, loadedAt } = this.state.accountHistory;
+      if (status === "idle" || status === "error" || (status === "ready" && (!loadedAt || Date.now() - loadedAt > 5 * 60_000))) {
+        void this.loadAccountHistory(true);
+      }
+    }
+  };
+
+  /** Load the YouTube watch history feed (shelves such as Today, Yesterday, …). */
+  loadAccountHistory = async (force = false): Promise<void> => {
+    const token = this.state.accountToken;
+    if (!token) return;
+    const current = this.state.accountHistory;
+    if (current.status === "loading") return;
+    if (!force && current.status === "ready") return;
+    const request = ++this.historyRequest;
+    this.setState({ accountHistory: { ...current, status: "loading", message: undefined } });
+    try {
+      const sections = await fetchHistory(token.accessToken);
+      if (request !== this.historyRequest || this.state.accountToken?.accessToken !== token.accessToken) return;
+      this.setState({ accountHistory: { status: "ready", sections, loadedAt: Date.now() } });
+    } catch (error) {
+      if (request !== this.historyRequest) return;
+      if (error instanceof ApiError && (error.code === "AUTH_EXPIRED" || error.code === "AUTH_REQUIRED" || error.code === "SCOPE_MISSING")) {
+        this.handleAuthLoss();
+        return;
+      }
+      this.setState({
+        accountHistory: {
+          ...this.state.accountHistory,
+          status: "error",
+          message: errorMessage(error, "Couldn't load your YouTube history."),
+        },
+      });
+    }
+  };
+
+  /** Home calls this on mount; loads the mirror feed once per session (or after a reset). */
+  ensureAccountHistory = (): void => {
+    if (!this.isMirroringHistory()) return;
+    const { status } = this.state.accountHistory;
+    if (status === "idle") void this.loadAccountHistory();
+  };
+
+  loadAccountPlaylists = async (force = false): Promise<void> => {
+    const token = this.state.accountToken;
+    if (!token) {
+      this.setState({ accountPlaylists: { status: "idle", items: [] } });
+      return;
+    }
+    const current = this.state.accountPlaylists;
+    if (current.status === "loading") return;
+    if (!force && current.status === "ready") return;
+    const request = ++this.playlistsRequest;
+    this.setState({ accountPlaylists: { ...current, status: "loading", message: undefined } });
+    try {
+      const items = await fetchPlaylists(token.accessToken);
+      if (request !== this.playlistsRequest || this.state.accountToken?.accessToken !== token.accessToken) return;
+      this.setState({ accountPlaylists: { status: "ready", items } });
+    } catch (error) {
+      if (request !== this.playlistsRequest) return;
+      if (error instanceof ApiError && (error.code === "AUTH_EXPIRED" || error.code === "AUTH_REQUIRED" || error.code === "SCOPE_MISSING")) {
+        this.handleAuthLoss();
+        return;
+      }
+      this.setState({
+        accountPlaylists: {
+          ...this.state.accountPlaylists,
+          status: "error",
+          message: errorMessage(error, "Couldn't load your YouTube playlists."),
+        },
+      });
+    }
+  };
+
+  /**
+   * Import a YouTube playlist (by id, public or in the listener's library) into Side B.
+   * Snapshot: the songs are copied now and can be edited freely.
+   * Linked: Side B keeps the YouTube playlist id and re-reads it whenever the playlist is opened.
+   */
+  importYouTubePlaylist = async (playlistId: string, mode: PlaylistImportMode): Promise<ImportPlaylistResult> => {
+    const token = this.state.accountToken?.accessToken || "";
+    let data;
+    try {
+      data = await fetchPlaylist(playlistId, token);
+    } catch (error) {
+      if (error instanceof ApiError && (error.code === "AUTH_EXPIRED" || error.code === "AUTH_REQUIRED" || error.code === "SCOPE_MISSING")) this.handleAuthLoss();
+      return { ok: false, message: errorMessage(error, "Couldn't import that playlist. Try again.") };
+    }
+    const ids: string[] = [];
+    for (const track of data.tracks) {
+      const saved = this.remember(track);
+      if (!ids.includes(saved.id)) ids.push(saved.id);
+    }
+    if (ids.length === 0) {
+      return {
+        ok: false,
+        message:
+          data.skipped > 0
+            ? "That playlist has no songs — Side B imports music only, so videos, Shorts and podcasts are left out."
+            : "That playlist has no songs yet.",
+      };
+    }
+    const playlist: Playlist = {
+      id: uid("pl"),
+      name: (data.title || "YouTube playlist").trim().slice(0, 80),
+      description: mode === "linked" ? "Linked to YouTube Music — refreshes when opened." : "Imported from YouTube Music.",
+      trackIds: ids,
+      createdAt: Date.now(),
+      accent: ARTIST_ACCENTS[Math.floor(Math.random() * ARTIST_ACCENTS.length)],
+      source: "youtube",
+      youtubePlaylistId: data.playlistId,
+      linked: mode === "linked",
+      refreshedAt: Date.now(),
+    };
+    this.setState((state) => ({ playlists: [playlist, ...state.playlists] }));
+    this.persist();
+    return { ok: true, playlist };
+  };
+
+  /** Re-read a linked playlist's songs from YouTube. `silent` skips the toast and is throttled. */
+  refreshLinkedPlaylist = async (playlistId: string, options: { silent?: boolean } = {}): Promise<boolean> => {
+    const playlist = this.state.playlists.find((item) => item.id === playlistId);
+    if (!playlist || playlist.source !== "youtube" || !playlist.youtubePlaylistId) return false;
+    if (this.state.refreshingPlaylistId) return false;
+    const now = Date.now();
+    const lastAttempt = this.refreshAttempts.get(playlistId) || 0;
+    if (options.silent && now - lastAttempt < 60_000) return false;
+    this.refreshAttempts.set(playlistId, now);
+    const youtubeId = playlist.youtubePlaylistId;
+    this.setState({ refreshingPlaylistId: playlistId });
+    try {
+      const data = await fetchPlaylist(youtubeId, this.state.accountToken?.accessToken || "");
+      const ids: string[] = [];
+      for (const track of data.tracks) {
+        const saved = this.remember(track);
+        if (!ids.includes(saved.id)) ids.push(saved.id);
+      }
+      if (ids.length === 0 && playlist.trackIds.length > 0) {
+        // A refresh that finds no songs keeps the playlist's current songs instead of emptying it.
+        if (!options.silent) this.toast(`No songs left in "${playlist.name}" on YouTube — keeping its current songs.`, "error");
+        return false;
+      }
+      const exists = this.state.playlists.some((item) => item.id === playlistId);
+      if (exists) {
+        this.setState((state) => ({
+          playlists: state.playlists.map((item) =>
+            item.id === playlistId ? { ...item, trackIds: ids, refreshedAt: Date.now() } : item,
+          ),
+        }));
+        this.persist();
+        if (!options.silent) this.toast(`Refreshed "${playlist.name}"`, "success");
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && (error.code === "AUTH_EXPIRED" || error.code === "AUTH_REQUIRED" || error.code === "SCOPE_MISSING")) this.handleAuthLoss();
+      else if (!options.silent) this.toast(errorMessage(error, "Couldn't refresh this playlist. Try again."), "error");
+      return false;
+    } finally {
+      if (this.state.refreshingPlaylistId === playlistId) this.setState({ refreshingPlaylistId: null });
+    }
   };
 
   /* ------------------------------ local files ------------------------------ */

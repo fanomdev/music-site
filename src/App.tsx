@@ -1,5 +1,5 @@
 import { useEffect, useRef, type CSSProperties } from "react";
-import { Settings2, Upload } from "lucide-react";
+import { Settings2, Upload, UserRound } from "lucide-react";
 import { cx } from "./lib/format";
 import { store, useStore } from "./state/store";
 import { Sidebar } from "./components/Sidebar";
@@ -39,6 +39,8 @@ export default function App() {
   const route = useStore((state) => state.route);
   const accent = useStore((state) => state.accent);
   const lyricsFont = useStore((state) => state.lyricsFont);
+  const account = useStore((state) => state.account);
+  const signedIn = useStore((state) => Boolean(state.accountToken && state.account));
   const mainRef = useRef<HTMLElement>(null);
 
   // Each route starts at the top of its own scroll area.
@@ -77,6 +79,17 @@ export default function App() {
             <span>Side B</span>
           </button>
           <div className="mobile-top-actions">
+            {signedIn && account && (
+              <button
+                type="button"
+                className="icon-btn mobile-avatar"
+                onClick={() => store.setOverlay("settings", true)}
+                aria-label={`Google account — ${account.name || "signed in"}. Open account settings`}
+                title="Google account"
+              >
+                {account.photo ? <img src={account.photo} alt="" referrerPolicy="no-referrer" /> : <UserRound size={18} />}
+              </button>
+            )}
             <button type="button" className="icon-btn" onClick={() => store.setOverlay("import", true)} aria-label="Import local files" title="Import files">
               <Upload size={18} />
             </button>

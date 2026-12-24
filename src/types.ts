@@ -61,6 +61,9 @@ export interface LyricsResult {
   local?: boolean;
 }
 
+/** Where a playlist came from: made in Side B, or imported from a YouTube / YouTube Music playlist. */
+export type PlaylistSource = "sideb" | "youtube";
+
 export interface Playlist {
   id: string;
   name: string;
@@ -68,6 +71,35 @@ export interface Playlist {
   trackIds: string[];
   createdAt: number;
   accent: string;
+  source?: PlaylistSource;
+  /** The YouTube playlist id this was imported from (bare id, no `VL` prefix). */
+  youtubePlaylistId?: string;
+  /** Imported as a live link: Side B re-reads the YouTube playlist when it is opened. */
+  linked?: boolean;
+  /** Last time a linked playlist was read from YouTube (epoch ms). */
+  refreshedAt?: number;
+}
+
+/** Which watch history Home's "Recently played" shelf shows. */
+export type HistorySource = "local" | "youtube";
+
+export interface AccountProfile {
+  name: string;
+  handle?: string;
+  photo?: string;
+}
+
+export interface AccountPlaylist {
+  playlistId: string;
+  title: string;
+  count: number;
+  subtitle?: string;
+  thumbnail?: string;
+}
+
+export interface HistorySection {
+  label: string;
+  tracks: Track[];
 }
 
 export type PlayerStyle = "glass" | "poster" | "minimal" | "editor";
@@ -137,5 +169,9 @@ export interface PersistedState {
   lastTrackId: string | null;
   queueIds: string[];
   queueIndex: number;
+  /** "youtube" mirrors the signed-in account's YouTube history on Home while a session is active. */
+  historySource: HistorySource;
+  /** Last known Google profile for this session (cleared when the session ends). */
+  account: AccountProfile | null;
 }
 
