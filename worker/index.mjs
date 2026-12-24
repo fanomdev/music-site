@@ -44,8 +44,9 @@ const VERSION = "2.0.0";
 // YouTube periodically refuses the Worker's own egress with a bot check (LOGIN_REQUIRED). A Durable
 // Object pinned to one of these regions makes its outbound requests from clean addresses: it
 // resolves the track and proxies the audio back (see worker/egress.mjs). The Worker tries its own
-// egress first and falls back to these regions when it is refused.
-const EGRESS_HINTS = ["weur", "afr", "me"];
+// egress first and falls back to these regions when it is refused. YouTube refuses address ranges
+// in waves, so the list covers several continents; the last region that worked is tried first.
+const EGRESS_HINTS = ["weur", "eeur", "enam", "wnam", "sam", "afr", "me", "apac", "oc"];
 const DIRECT_COOLDOWN_MS = 5 * 60 * 1000;
 let preferredHint = EGRESS_HINTS[0];
 let directBlockedUntil = 0;
